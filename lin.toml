@@ -1,7 +1,7 @@
 [package]
 name = "audio-mixer"
-version = "0.1.0"
-lin = ">=0.20.0"
+version = "0.1.1"
+lin = ">=0.21.0"
 entry = "src"
 description = "Pure-Lin mono/stereo software audio mixer with linear resampling, pan, fades, looping, 2D distance attenuation, soft clipping, and voice limits."
 description_zh = "纯 Lin 单声道/立体声软件混音器，支持线性重采样、声像、淡入淡出、循环、二维距离衰减、软限幅与声部硬上限。"
