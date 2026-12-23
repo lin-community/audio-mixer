@@ -1,0 +1,60 @@
+//! Structured error types for the audio mixer.
+
+/// Error categories returned by `Mixer` construction and playback operations.
+pub enum MixerErrorKind {
+	InvalidFormat
+	InvalidConfig
+	MaxVoices
+	UnknownVoice
+}
+
+/// Structured error returned by `audio-mixer` APIs.
+pub struct MixerError {
+	pub kind: MixerErrorKind
+	pub message: String
+}
+
+def MixerErrorKind {
+	/// Returns the canonical name of this error kind.
+	pub fun Name(self) -> String {
+		match self {
+			.InvalidFormat => "InvalidFormat"
+			.InvalidConfig => "InvalidConfig"
+			.MaxVoices => "MaxVoices"
+			.UnknownVoice => "UnknownVoice"
+		}
+	}
+}
+
+def MixerError {
+	/// Formats this error as a human-readable message.
+	pub fun Message(self) -> String {
+		"audio-mixer: ${self.kind.Name()}: ${self.message}"
+	}
+}
+
+def MixerError: ToString {
+	pub fun ToString(self) -> String {
+		self.Message()
+	}
+}
+
+/// Constructs an `InvalidFormat` error.
+pub fun ErrInvalidFormat(msg: String) -> MixerError {
+	MixerError{ kind: .InvalidFormat; message: msg }
+}
+
+/// Constructs an `InvalidConfig` error.
+pub fun ErrInvalidConfig(msg: String) -> MixerError {
+	MixerError{ kind: .InvalidConfig; message: msg }
+}
+
+/// Constructs a `MaxVoices` error.
+pub fun ErrMaxVoices(msg: String) -> MixerError {
+	MixerError{ kind: .MaxVoices; message: msg }
+}
+
+/// Constructs an `UnknownVoice` error.
+pub fun ErrUnknownVoice(msg: String) -> MixerError {
+	MixerError{ kind: .UnknownVoice; message: msg }
+}

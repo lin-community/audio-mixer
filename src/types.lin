@@ -1,0 +1,108 @@
+//! Configuration, format, and per-voice playback option types.
+
+import core.math
+
+/// Pre-allocation hard budgets enforced by `Mixer`.
+pub struct MixerLimits {
+	pub maxVoices: I64 = 128
+	pub maxFramesPerMix: I64 = 65536
+}
+
+def MixerLimits {
+	/// Returns default mixer limits (`128` voices, `65536` frames per `Mix` call).
+	pub fun Default() -> MixerLimits {
+		MixerLimits{}
+	}
+}
+
+/// Output PCM format for a `Mixer` (mono or stereo only).
+pub struct MixerFormat {
+	pub sampleRate: I64 = 48000
+	pub channels: I64 = 2
+}
+
+def MixerFormat {
+	/// Returns the default stereo 48 kHz format.
+	pub fun Default() -> MixerFormat {
+		MixerFormat{}
+	}
+
+	/// Creates a mono format at the given sample rate.
+	pub fun Mono(sampleRate: I64) -> MixerFormat {
+		MixerFormat{ sampleRate: sampleRate; channels: 1 }
+	}
+
+	/// Creates a stereo format at the given sample rate.
+	pub fun Stereo(sampleRate: I64) -> MixerFormat {
+		MixerFormat{ sampleRate: sampleRate; channels: 2 }
+	}
+}
+
+/// Playback parameters for starting a new voice on a `Mixer`.
+pub struct PlayOptions {
+	pub volume: F64 = 1.0
+	pub pan: F64 = 0.0
+	pub looping: Bool = false
+	pub fadeInFrames: I64 = 0
+	pub fadeOutFrames: I64 = 0
+	pub x: F64 = 0.0
+	pub y: F64 = 0.0
+	pub spatial: Bool = false
+}
+
+def PlayOptions {
+	/// Returns default unity-gain, centered, non-looping playback options.
+	pub fun Default() -> PlayOptions {
+		PlayOptions{}
+	}
+}
+
+/// Returns `true` if `x` is neither NaN nor infinite.
+@NoGC
+pub fun IsFinite(x: F64) -> Bool {
+	x == x && x - x == 0.0
+}
+
+/// Clamps `x` to `[-1.0, 1.0]`, mapping NaN to `0.0`.
+@NoGC
+pub fun ClampOutput(x: F64) -> F64 {
+	if !(x == x) { return 0.0 }
+	if x > 1.0 { return 1.0 }
+	if x < -1.0 { return -1.0 }
+	x
+}
+
+/// Smooth hyperbolic-tangent soft clipper mapping `(-inf, +inf)` into `[-1.0, 1.0]`.
+/// Non-finite NaN inputs map to `0.0`.
+@NoGC
+pub fun SoftClipSample(x: F64) -> F64 {
+	if !(x == x) { return 0.0 }
+	if x > 20.0 { return 1.0 }
+	if x < -20.0 { return -1.0 }
+	let e2x = math.Exp(2.0 * x)
+	(e2x - 1.0) / (e2x + 1.0)
+}
+
+/// Computes inverse-distance 2D attenuation `1 / (1 + distance)`.
+/// Returns `0.0` if any coordinate difference is non-finite.
+@NoGC
+pub fun DistanceAttenuation(x: F64, y: F64, listenerX: F64, listenerY: F64) -> F64 {
+	let dx = x - listenerX
+	let dy = y - listenerY
+	if !IsFinite(dx) || !IsFinite(dy) { return 0.0 }
+	let dist = math.Sqrt(dx * dx + dy * dy)
+	if !IsFinite(dist) { return 0.0 }
+	1.0 / (1.0 + dist)
+}
+
+/// Computes linear balance left/right gains for `pan` in `[-1.0, 1.0]`.
+/// At `pan = 0.0`, both gains are `1.0` (exact unity center); `-1.0` is hard left, `+1.0` is hard right.
+@NoGC
+fun PanGainLeft(pan: F64) -> F64 {
+	math.Clamp(1.0 - pan, 0.0, 1.0)
+}
+
+@NoGC
+fun PanGainRight(pan: F64) -> F64 {
+	math.Clamp(1.0 + pan, 0.0, 1.0)
+}

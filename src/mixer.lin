@@ -1,0 +1,521 @@
+//! Pure-Lin mono/stereo software audio mixer consuming `audio.AudioBuffer`.
+//! Portable across Native, `wasm32`, and `js` (no network, filesystem, or clock dependencies).
+
+import audio
+import core.math
+
+struct Voice {
+	id: I64
+	samples: List[F64]
+	srcChannels: I64
+	srcFrames: I64
+	pos: F64
+	rateStep: F64
+	volume: F64
+	pan: F64
+	gainL: F64
+	gainR: F64
+	looping: Bool
+	fadeInFrames: I64
+	fadeOutFrames: I64
+	elapsedFrames: I64
+	spatial: Bool
+	x: F64
+	y: F64
+	atten: F64
+}
+
+/// Pure-Lin mono/stereo software audio mixer with voice limits, linear resampling,
+/// panning, fade envelopes, looping, 2D distance attenuation, and output limiting.
+pub struct Mixer {
+	format: MixerFormat
+	limits: MixerLimits
+	masterVolume: F64
+	softClip: Bool
+	listenerX: F64
+	listenerY: F64
+	nextId: I64
+	voices: List[Voice]
+	scratch: List[F64]
+}
+
+def Mixer {
+	/// Creates a new `Mixer` for the given mono/stereo format and hard resource limits.
+	pub fun New(fmt: MixerFormat, limits: MixerLimits) -> Mixer ! MixerError {
+		if fmt.sampleRate <= 0 {
+			return .Err(ErrInvalidFormat("sampleRate must be positive, got ${fmt.sampleRate}"))
+		}
+		if fmt.channels != 1 && fmt.channels != 2 {
+			return .Err(ErrInvalidFormat("channels must be 1 (mono) or 2 (stereo), got ${fmt.channels}"))
+		}
+		if limits.maxVoices <= 0 {
+			return .Err(ErrInvalidConfig("maxVoices must be positive, got ${limits.maxVoices}"))
+		}
+		if limits.maxFramesPerMix <= 0 {
+			return .Err(ErrInvalidConfig("maxFramesPerMix must be positive, got ${limits.maxFramesPerMix}"))
+		}
+		let voices: List[Voice] = []
+		let scratch: List[F64] = []
+		.Ok(Mixer{
+			format: fmt
+			limits: limits
+			masterVolume: 1.0
+			softClip: false
+			listenerX: 0.0
+			listenerY: 0.0
+			nextId: 1
+			voices: voices
+			scratch: scratch
+		})
+	}
+
+	/// Returns the mixer output format.
+	pub fun Format(self) -> MixerFormat {
+		self.format
+	}
+
+	/// Returns the configured mixer limits.
+	pub fun Limits(self) -> MixerLimits {
+		self.limits
+	}
+
+	/// Returns the number of currently active voices.
+	pub fun ActiveVoices(self) -> I64 {
+		self.voices.Len()
+	}
+
+	/// Returns the current master volume linear gain.
+	pub fun MasterVolume(self) -> F64 {
+		self.masterVolume
+	}
+
+	/// Sets the master volume linear gain (clamped to non-finite -> `0.0`, negative -> `0.0`).
+	pub fun SetMasterVolume(var self, volume: F64) {
+		if !IsFinite(volume) || volume < 0.0 {
+			self.masterVolume = 0.0
+			return
+		}
+		self.masterVolume = volume
+	}
+
+	/// Returns whether smooth `tanh` soft clipping is enabled on the master bus.
+	pub fun SoftClipEnabled(self) -> Bool {
+		self.softClip
+	}
+
+	/// Enables or disables smooth `tanh` soft clipping on the master bus.
+	/// When disabled (default), outputs are exact inside `[-1.0, 1.0]` and hard-clamped outside.
+	pub fun SetSoftClip(var self, enabled: Bool) {
+		self.softClip = enabled
+	}
+
+	/// Updates the 2D listener position and refreshes attenuation for spatial voices.
+	pub fun SetListenerPosition(var self, x: F64, y: F64) {
+		if !IsFinite(x) || !IsFinite(y) { return }
+		self.listenerX = x
+		self.listenerY = y
+		var i: I64 = 0
+		let n = self.voices.Len()
+		for i < n {
+			if self.voices[i].spatial {
+				self.voices[i].atten = DistanceAttenuation(self.voices[i].x, self.voices[i].y, x, y)
+			}
+			i += 1
+		}
+	}
+
+	/// Starts playing `buf` with `opts`, returning the assigned voice handle.
+	/// Fails with `MaxVoices` if `ActiveVoices() >= limits.maxVoices`.
+	pub fun Play(var self, buf: audio.AudioBuffer, opts: PlayOptions) -> I64 ! MixerError {
+		if buf.sampleRate <= 0 {
+			return .Err(ErrInvalidFormat("buffer sampleRate must be positive, got ${buf.sampleRate}"))
+		}
+		if buf.channels <= 0 {
+			return .Err(ErrInvalidFormat("buffer channels must be positive, got ${buf.channels}"))
+		}
+		if buf.samples.Len() % buf.channels != 0 {
+			return .Err(ErrInvalidFormat("buffer samples length must be divisible by channels"))
+		}
+		if !IsFinite(opts.volume) || opts.volume < 0.0 {
+			return .Err(ErrInvalidConfig("volume must be finite and non-negative"))
+		}
+		if !IsFinite(opts.pan) { return .Err(ErrInvalidConfig("pan must be finite")) }
+		if opts.fadeInFrames < 0 {
+			return .Err(ErrInvalidConfig("fadeInFrames must be non-negative"))
+		}
+		if opts.fadeOutFrames < 0 {
+			return .Err(ErrInvalidConfig("fadeOutFrames must be non-negative"))
+		}
+		if opts.spatial && (!IsFinite(opts.x) || !IsFinite(opts.y)) {
+			return .Err(ErrInvalidConfig("spatial coordinates must be finite"))
+		}
+		if self.voices.Len() >= self.limits.maxVoices {
+			return .Err(ErrMaxVoices("active voice limit ${self.limits.maxVoices} reached"))
+		}
+
+		let id = self.nextId
+		self.nextId += 1
+
+		let srcFrames = buf.samples.Len() / buf.channels
+		if srcFrames == 0 { return .Ok(id) }
+
+		let clampedPan = math.Clamp(opts.pan, -1.0, 1.0)
+		let atten = if opts.spatial { DistanceAttenuation(opts.x, opts.y, self.listenerX, self.listenerY) } else { 1.0 }
+
+		// Copy samples so subsequent external mutations of `buf` cannot corrupt playback.
+		let totalSamples = buf.samples.Len()
+		let copied: List[F64] = List[F64].WithCapacity(totalSamples)
+		var si: I64 = 0
+		for si < totalSamples {
+			copied.Push(buf.samples[si])
+			si += 1
+		}
+
+		let v = Voice{
+			id: id
+			samples: copied
+			srcChannels: buf.channels
+			srcFrames: srcFrames
+			pos: 0.0
+			rateStep: buf.sampleRate as F64 / self.format.sampleRate as F64
+			volume: opts.volume
+			pan: clampedPan
+			gainL: PanGainLeft(clampedPan)
+			gainR: PanGainRight(clampedPan)
+			looping: opts.looping
+			fadeInFrames: opts.fadeInFrames
+			fadeOutFrames: opts.fadeOutFrames
+			elapsedFrames: 0
+			spatial: opts.spatial
+			x: opts.x
+			y: opts.y
+			atten: atten
+		}
+		self.voices.Push(v)
+		.Ok(id)
+	}
+
+	/// Immediately stops and removes `voice`. Returns `true` if the voice was active.
+	pub fun Stop(var self, voice: I64) -> Bool {
+		let idx = self.FindVoiceIndex(voice)
+		if idx < 0 { return false }
+		self.RemoveVoiceAt(idx)
+		true
+	}
+
+	/// Sets linear volume gain for an active `voice`. Returns `false` if unknown or invalid.
+	pub fun SetVolume(var self, voice: I64, volume: F64) -> Bool {
+		if !IsFinite(volume) || volume < 0.0 { return false }
+		let idx = self.FindVoiceIndex(voice)
+		if idx < 0 { return false }
+		self.voices[idx].volume = volume
+		true
+	}
+
+	/// Sets stereo pan in `[-1.0, 1.0]` for an active `voice`. Returns `false` if unknown or non-finite.
+	pub fun SetPan(var self, voice: I64, pan: F64) -> Bool {
+		if !IsFinite(pan) { return false }
+		let idx = self.FindVoiceIndex(voice)
+		if idx < 0 { return false }
+		let p = math.Clamp(pan, -1.0, 1.0)
+		self.voices[idx].pan = p
+		self.voices[idx].gainL = PanGainLeft(p)
+		self.voices[idx].gainR = PanGainRight(p)
+		true
+	}
+
+	/// Enables 2D spatial attenuation and sets world position `(x, y)` for an active `voice`.
+	/// Returns `false` if the voice is unknown or coordinates are non-finite.
+	pub fun SetPosition(var self, voice: I64, x: F64, y: F64) -> Bool {
+		if !IsFinite(x) || !IsFinite(y) { return false }
+		let idx = self.FindVoiceIndex(voice)
+		if idx < 0 { return false }
+		self.voices[idx].spatial = true
+		self.voices[idx].x = x
+		self.voices[idx].y = y
+		self.voices[idx].atten = DistanceAttenuation(x, y, self.listenerX, self.listenerY)
+		true
+	}
+
+	/// Mixes `frames` output frames (clamped to `[0, limits.maxFramesPerMix]`) into interleaved `List[F32]`.
+	/// Returned length is `clampedFrames * format.channels`.
+	pub fun Mix(var self, frames: I64) -> List[F32] {
+		if frames <= 0 { return [] }
+		let nFrames = if frames > self.limits.maxFramesPerMix { self.limits.maxFramesPerMix } else { frames }
+		let outCh = self.format.channels
+		let totalOut = nFrames * outCh
+
+		// Reuse internal scratch buffer across calls to avoid repeated F64 buffer allocations.
+		self.PrepareScratch(totalOut)
+
+		var vi = self.voices.Len() - 1
+		for vi >= 0 {
+			let done = MixVoice(var self.voices[vi], self.scratch, nFrames, outCh)
+			if done {
+				self.RemoveVoiceAt(vi)
+			}
+			vi -= 1
+		}
+
+		let out: List[F32] = List[F32].WithCapacity(totalOut)
+		let master = self.masterVolume
+		let useSoftClip = self.softClip
+		var i: I64 = 0
+		for i < totalOut {
+			let scaled = self.scratch[i] * master
+			let limited = if useSoftClip { SoftClipSample(scaled) } else { ClampOutput(scaled) }
+			out.Push(limited as F32)
+			i += 1
+		}
+		out
+	}
+
+	fun FindVoiceIndex(self, voice: I64) -> I64 {
+		var i: I64 = 0
+		let n = self.voices.Len()
+		for i < n {
+			if self.voices[i].id == voice { return i }
+			i += 1
+		}
+		-1
+	}
+
+	fun RemoveVoiceAt(var self, idx: I64) {
+		let last = self.voices.Len() - 1
+		if idx < last {
+			self.voices[idx] = self.voices[last]
+		}
+		match self.voices.Pop() {
+			.Some(_) => {}
+			.None => {}
+		}
+	}
+
+	fun PrepareScratch(var self, total: I64) {
+		let curLen = self.scratch.Len()
+		if curLen < total {
+			var i: I64 = 0
+			for i < curLen {
+				self.scratch[i] = 0.0
+				i += 1
+			}
+			var j = curLen
+			for j < total {
+				self.scratch.Push(0.0)
+				j += 1
+			}
+			return
+		}
+		var i: I64 = 0
+		for i < total {
+			self.scratch[i] = 0.0
+			i += 1
+		}
+	}
+}
+
+/// Mixes up to `nFrames` of a single voice into `dst`. Returns `true` when the voice finishes.
+@NoGC
+fun MixVoice(var v: Voice, dst: List[F64], nFrames: I64, outCh: I64) -> Bool {
+	let srcFrames = v.srcFrames
+	if srcFrames <= 0 { return true }
+	let srcFramesF = srcFrames as F64
+	let srcCh = v.srcChannels
+	let rateStep = v.rateStep
+	let baseGain = v.volume * v.atten
+	let gainL = baseGain * v.gainL
+	let gainR = baseGain * v.gainR
+	let looping = v.looping
+	let fadeInFrames = v.fadeInFrames
+	let fadeOutFrames = v.fadeOutFrames
+	let hasFadeIn = fadeInFrames > 0
+	let hasFadeOut = !looping && fadeOutFrames > 0
+	let sameRate = rateStep == 1.0 && !hasFadeIn && !hasFadeOut && v.pos == v.pos as I64 as F64
+
+	if sameRate && outCh == 1 && srcCh == 1 {
+		return MixVoiceMonoFast(var v, dst, nFrames, baseGain)
+	}
+	if sameRate && outCh == 2 && srcCh == 2 {
+		return MixVoiceStereoFast(var v, dst, nFrames, gainL, gainR)
+	}
+
+	var pos = v.pos
+	var elapsed = v.elapsedFrames
+	let samples = v.samples
+	let hasEnv = hasFadeIn || hasFadeOut
+	var f: I64 = 0
+	for f < nFrames {
+		if pos >= srcFramesF {
+			if looping {
+				pos = WrapPosition(pos, srcFramesF)
+			} else {
+				v.pos = pos
+				v.elapsedFrames = elapsed
+				return true
+			}
+		}
+
+		let idx = pos as I64
+		let frac = pos - idx as F64
+		let nextIdx = if idx + 1 < srcFrames {
+			idx + 1
+		} else if looping {
+			0
+		} else {
+			idx
+		}
+
+		var env = 1.0
+		if hasEnv {
+			if hasFadeIn && elapsed < fadeInFrames {
+				env = elapsed as F64 / fadeInFrames as F64
+			}
+			if hasFadeOut {
+				let remaining = (srcFramesF - pos) / rateStep
+				if remaining < fadeOutFrames as F64 {
+					let fo = if remaining <= 0.0 { 0.0 } else { remaining / fadeOutFrames as F64 }
+					if fo < env {
+						env = fo
+					}
+				}
+			}
+		}
+
+		if outCh == 1 {
+			let s = SampleMono(samples, srcCh, idx, nextIdx, frac)
+			dst[f] = dst[f] + s * baseGain * env
+		} else {
+			let base0 = idx * srcCh
+			let base1 = nextIdx * srcCh
+			let sL0 = samples[base0]
+			let sL1 = samples[base1]
+			let sL = sL0 + (sL1 - sL0) * frac
+			let sR = if srcCh >= 2 {
+				let r0 = samples[base0 + 1]
+				let r1 = samples[base1 + 1]
+				r0 + (r1 - r0) * frac
+			} else {
+				sL
+			}
+			let outIdx = f * 2
+			dst[outIdx] = dst[outIdx] + sL * gainL * env
+			dst[outIdx + 1] = dst[outIdx + 1] + sR * gainR * env
+		}
+
+		pos = pos + rateStep
+		elapsed += 1
+		f += 1
+	}
+
+	v.pos = pos
+	v.elapsedFrames = elapsed
+	if !looping && pos >= srcFramesF { return true }
+	false
+}
+
+@NoGC
+fun MixVoiceMonoFast(var v: Voice, dst: List[F64], nFrames: I64, gain: F64) -> Bool {
+	let srcFrames = v.srcFrames
+	let samples = v.samples
+	let looping = v.looping
+	var idx = v.pos as I64
+	var outIdx: I64 = 0
+	var rem = nFrames
+	for rem > 0 {
+		if idx >= srcFrames {
+			if looping {
+				idx = 0
+			} else {
+				v.pos = idx as F64
+				v.elapsedFrames = v.elapsedFrames + outIdx
+				return true
+			}
+		}
+		let avail = srcFrames - idx
+		let take = if rem < avail { rem } else { avail }
+		var k: I64 = 0
+		for k < take {
+			dst[outIdx + k] = dst[outIdx + k] + samples[idx + k] * gain
+			k += 1
+		}
+		idx += take
+		outIdx += take
+		rem -= take
+	}
+	v.pos = idx as F64
+	v.elapsedFrames = v.elapsedFrames + nFrames
+	!looping && idx >= srcFrames
+}
+
+@NoGC
+fun MixVoiceStereoFast(var v: Voice, dst: List[F64], nFrames: I64, gainL: F64, gainR: F64) -> Bool {
+	let srcFrames = v.srcFrames
+	let samples = v.samples
+	let looping = v.looping
+	var idx = v.pos as I64
+	var outFrame: I64 = 0
+	var rem = nFrames
+	for rem > 0 {
+		if idx >= srcFrames {
+			if looping {
+				idx = 0
+			} else {
+				v.pos = idx as F64
+				v.elapsedFrames = v.elapsedFrames + outFrame
+				return true
+			}
+		}
+		let avail = srcFrames - idx
+		let take = if rem < avail { rem } else { avail }
+		var sIdx = idx * 2
+		var dIdx = outFrame * 2
+		var k: I64 = 0
+		for k < take {
+			dst[dIdx] = dst[dIdx] + samples[sIdx] * gainL
+			dst[dIdx + 1] = dst[dIdx + 1] + samples[sIdx + 1] * gainR
+			sIdx += 2
+			dIdx += 2
+			k += 1
+		}
+		idx += take
+		outFrame += take
+		rem -= take
+	}
+	v.pos = idx as F64
+	v.elapsedFrames = v.elapsedFrames + nFrames
+	!looping && idx >= srcFrames
+}
+
+@NoGC
+fun SampleMono(samples: List[F64], srcCh: I64, idx: I64, nextIdx: I64, frac: F64) -> F64 {
+	if srcCh == 1 {
+		let s0 = samples[idx]
+		return s0 + (samples[nextIdx] - s0) * frac
+	}
+	let invCh = 1.0 / srcCh as F64
+	let base0 = idx * srcCh
+	let base1 = nextIdx * srcCh
+	var sum0 = 0.0
+	var sum1 = 0.0
+	var c: I64 = 0
+	for c < srcCh {
+		sum0 += samples[base0 + c]
+		sum1 += samples[base1 + c]
+		c += 1
+	}
+	let s0 = sum0 * invCh
+	let s1 = sum1 * invCh
+	s0 + (s1 - s0) * frac
+}
+
+@NoGC
+fun WrapPosition(pos: F64, lenF: F64) -> F64 {
+	var p = pos
+	if p >= lenF * 2.0 {
+		p = math.Fract(p / lenF) * lenF
+	} else {
+		p = p - lenF
+	}
+	if p >= lenF || p < 0.0 { return 0.0 }
+	p
+}

@@ -1,0 +1,94 @@
+@file:When(BuildTarget.IS_TEST)
+
+import audio
+import std.testing
+
+fun MakeBenchStereo(sampleRate: I64, frames: I64, freq: F64) -> audio.AudioBuffer {
+	let mono = audio.Sine(freq, sampleRate, frames, 0.5)
+	let samples: List[F64] = []
+	var i: I64 = 0
+	for i < frames {
+		let s = mono.samples[i]
+		samples.Push(s)
+		samples.Push(s * 0.8)
+		i += 1
+	}
+	match audio.NewBuffer(sampleRate, 2, samples) {
+		.Ok(b) => b
+		.Err(e) => panic "MakeBenchStereo failed: ${e}"
+	}
+}
+
+fun MustBenchMixer(fmt: MixerFormat, limits: MixerLimits) -> Mixer {
+	match Mixer.New(fmt, limits) {
+		.Ok(m) => m
+		.Err(e) => panic "Mixer.New failed: ${e}"
+	}
+}
+
+fun MustBenchPlay(m: ^Mixer, buf: audio.AudioBuffer, opts: PlayOptions) -> I64 {
+	match m.Play(buf, opts) {
+		.Ok(id) => id
+		.Err(e) => panic "Mixer.Play failed: ${e}"
+	}
+}
+
+@Bench
+fun BenchMixMono256(b: ^testing.Bench) {
+	let m = box MustBenchMixer(MixerFormat.Mono(48000), MixerLimits.Default())
+	let clip = audio.Sine(440.0, 48000, 1024, 0.5)
+	_ = MustBenchPlay(m, clip, PlayOptions{ volume: 0.75; looping: true })
+	b.SetBytes(256 * 4)
+	b.Iter(() => {
+		let out = m.Mix(256)
+		b.Keep(out[0])
+	})
+}
+
+@Bench
+fun BenchMixStereo512(b: ^testing.Bench) {
+	let m = box MustBenchMixer(MixerFormat.Stereo(48000), MixerLimits.Default())
+	let clip = MakeBenchStereo(48000, 1024, 440.0)
+	_ = MustBenchPlay(m, clip, PlayOptions{ volume: 0.75; pan: -0.25; looping: true })
+	b.SetBytes(512 * 2 * 4)
+	b.Iter(() => {
+		let out = m.Mix(512)
+		b.Keep(out[0])
+	})
+}
+
+@Bench
+fun BenchResample44kTo48k(b: ^testing.Bench) {
+	let m = box MustBenchMixer(MixerFormat.Stereo(48000), MixerLimits.Default())
+	let clip = MakeBenchStereo(44100, 2048, 440.0)
+	_ = MustBenchPlay(m, clip, PlayOptions{ volume: 0.8; pan: 0.1; looping: true })
+	b.SetBytes(512 * 2 * 4)
+	b.Iter(() => {
+		let out = m.Mix(512)
+		b.Keep(out[0])
+	})
+}
+
+@Bench
+fun BenchMix32Voices256(b: ^testing.Bench) {
+	let m = box MustBenchMixer(MixerFormat.Stereo(48000), MixerLimits{ maxVoices: 64; maxFramesPerMix: 1024 })
+	var v: I64 = 0
+	for v < 32 {
+		let rate: I64 = if v % 2 == 0 { 48000 } else { 44100 }
+		let clip = MakeBenchStereo(rate, 1024, 220.0 + v as F64 * 20.0)
+		_ = MustBenchPlay(m, clip, PlayOptions{
+			volume: 0.15
+			pan: -0.8 + v as F64 * 0.05
+			looping: true
+			spatial: v % 4 == 0
+			x: (v % 6) as F64
+			y: 2.0
+		})
+		v += 1
+	}
+	b.SetBytes(256 * 2 * 4)
+	b.Iter(() => {
+		let out = m.Mix(256)
+		b.Keep(out[0])
+	})
+}

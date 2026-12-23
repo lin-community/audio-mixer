@@ -1,0 +1,563 @@
+@file:When(BuildTarget.IS_TEST)
+
+import audio
+import core.math
+import std.testing
+
+fun MakeMonoBuf(sampleRate: I64, vals: List[F64]) -> audio.AudioBuffer {
+	match audio.NewBuffer(sampleRate, 1, vals) {
+		.Ok(b) => b
+		.Err(e) => panic "MakeMonoBuf failed: ${e}"
+	}
+}
+
+fun MakeStereoBuf(sampleRate: I64, vals: List[F64]) -> audio.AudioBuffer {
+	match audio.NewBuffer(sampleRate, 2, vals) {
+		.Ok(b) => b
+		.Err(e) => panic "MakeStereoBuf failed: ${e}"
+	}
+}
+
+fun MakeConstantMono(sampleRate: I64, frames: I64, value: F64) -> audio.AudioBuffer {
+	let s: List[F64] = []
+	var i: I64 = 0
+	for i < frames {
+		s.Push(value)
+		i += 1
+	}
+	MakeMonoBuf(sampleRate, s)
+}
+
+fun MakeConstantStereo(sampleRate: I64, frames: I64, left: F64, right: F64) -> audio.AudioBuffer {
+	let s: List[F64] = []
+	var i: I64 = 0
+	for i < frames {
+		s.Push(left)
+		s.Push(right)
+		i += 1
+	}
+	MakeStereoBuf(sampleRate, s)
+}
+
+fun MustNewMixer(fmt: MixerFormat, limits: MixerLimits) -> Mixer {
+	match Mixer.New(fmt, limits) {
+		.Ok(m) => m
+		.Err(e) => panic "Mixer.New failed: ${e}"
+	}
+}
+
+fun MustPlay(var m: Mixer, buf: audio.AudioBuffer, opts: PlayOptions) -> I64 {
+	match m.Play(buf, opts) {
+		.Ok(id) => id
+		.Err(e) => panic "Mixer.Play failed: ${e}"
+	}
+}
+
+fun AssertNear(t: ^testing.Test, actual: F64, expected: F64, eps: F64, label: String) {
+	let diff = math.Abs(actual - expected)
+	t.Assert(diff <= eps, "${label}: expected ${expected}, got ${actual} (diff ${diff} > ${eps})")
+}
+
+fun NextRand(var state: U64) -> U64 {
+	state = state ^ state >> 12 as U64
+	state = state ^ state << 25 as U64
+	state = state ^ state >> 27 as U64
+	state * 0x2545F4914F6CDD1D as U64
+}
+
+fun RandSigned(var state: U64) -> F64 {
+	let r = NextRand(var state)
+	let u = (r >> 11 as U64) as F64 / 9007199254740992.0
+	2.0 * u - 1.0
+}
+
+fun NaiveResampleMix(buf: audio.AudioBuffer, outRate: I64, outChannels: I64, volume: F64, pan: F64, nFrames: I64) -> List[F32] {
+	let srcFrames = buf.FrameCount()
+	let srcCh = buf.channels
+	let step = buf.sampleRate as F64 / outRate as F64
+	let gL = volume * math.Clamp(1.0 - pan, 0.0, 1.0)
+	let gR = volume * math.Clamp(1.0 + pan, 0.0, 1.0)
+	let out: List[F32] = []
+	var pos = 0.0
+	var f: I64 = 0
+	for f < nFrames {
+		if pos >= srcFrames as F64 {
+			var c: I64 = 0
+			for c < outChannels {
+				out.Push(0.0 as F32)
+				c += 1
+			}
+		} else {
+			let idx = pos as I64
+			let frac = pos - idx as F64
+			let nIdx = if idx + 1 < srcFrames { idx + 1 } else { idx }
+			if outChannels == 1 {
+				var s0 = 0.0
+				var s1 = 0.0
+				var c: I64 = 0
+				for c < srcCh {
+					s0 += buf.samples[idx * srcCh + c]
+					s1 += buf.samples[nIdx * srcCh + c]
+					c += 1
+				}
+				s0 = s0 / srcCh as F64
+				s1 = s1 / srcCh as F64
+				let v = (s0 + (s1 - s0) * frac) * volume
+				out.Push(ClampOutput(v) as F32)
+			} else {
+				let l0 = buf.samples[idx * srcCh]
+				let l1 = buf.samples[nIdx * srcCh]
+				let sL = l0 + (l1 - l0) * frac
+				let r0 = if srcCh >= 2 { buf.samples[idx * srcCh + 1] } else { l0 }
+				let r1 = if srcCh >= 2 { buf.samples[nIdx * srcCh + 1] } else { l1 }
+				let sR = r0 + (r1 - r0) * frac
+				out.Push(ClampOutput(sL * gL) as F32)
+				out.Push(ClampOutput(sR * gR) as F32)
+			}
+		}
+		pos = pos + step
+		f += 1
+	}
+	out
+}
+
+// Placed first per C19 (--race allocation-cluster hygiene).
+@Test
+fun TestRaceFourWorkersIndependentMixers(t: ^testing.Test) {
+	let tasks: List[Task[Bool]] = []
+	var w: I64 = 0
+	for w < 4 {
+		let workerId = w
+		tasks.Push(spawn {
+			var ok = true
+			var m = MustNewMixer(MixerFormat.Stereo(48000), MixerLimits{ maxVoices: 16; maxFramesPerMix: 1024 })
+			let freq = 220.0 + workerId as F64 * 110.0
+			let clip = audio.Sine(freq, 44100, 2048, 0.25)
+			var iter: I64 = 0
+			for iter < 40 {
+				let opts = PlayOptions{
+					volume: 0.5
+					pan: -0.5 + workerId as F64 * 0.3
+					looping: true
+					fadeInFrames: 16
+					spatial: iter % 2 == 0
+					x: (iter % 5) as F64
+					y: 2.0
+				}
+				match m.Play(clip, opts) {
+					.Ok(v) => {
+						let mixed = m.Mix(64)
+						if mixed.Len() != 128 {
+							ok = false
+						}
+						var i: I64 = 0
+						for i < mixed.Len() {
+							let s = mixed[i] as F64
+							if !IsFinite(s) || s < -1.0 || s > 1.0 {
+								ok = false
+							}
+							i += 1
+						}
+						_ = m.SetVolume(v, 0.25)
+						_ = m.SetPan(v, 0.25)
+						_ = m.SetPosition(v, 1.0, 1.0)
+						_ = m.Stop(v)
+					}
+					.Err(_) => {
+						ok = false
+					}
+				}
+				iter += 1
+			}
+			_ = m.Mix(32)
+			if m.ActiveVoices() != 0 {
+				ok = false
+			}
+			ok
+		})
+		w += 1
+	}
+
+	var allOk = true
+	var r: I64 = 0
+	for r < tasks.Len() {
+		if !tasks[r].Join() {
+			allOk = false
+		}
+		r += 1
+	}
+	t.Assert(allOk, "all 4 concurrent worker mixers succeeded")
+}
+
+@Test
+fun TestMonoGainExactness(t: ^testing.Test) {
+	var m = MustNewMixer(MixerFormat.Mono(48000), MixerLimits.Default())
+	let buf = MakeMonoBuf(48000, [0.5, -0.8, 0.25, 1.0, -1.0])
+	_ = MustPlay(var m, buf, PlayOptions{ volume: 0.5 })
+	let out = m.Mix(5)
+	t.Equal(out.Len(), 5)
+	AssertNear(t, out[0] as F64, 0.25, 1e-6, "sample 0")
+	AssertNear(t, out[1] as F64, -0.4, 1e-6, "sample 1")
+	AssertNear(t, out[2] as F64, 0.125, 1e-6, "sample 2")
+	AssertNear(t, out[3] as F64, 0.5, 1e-6, "sample 3")
+	AssertNear(t, out[4] as F64, -0.5, 1e-6, "sample 4")
+	t.Equal(m.ActiveVoices(), 0)
+}
+
+@Test
+fun TestDualVoiceClampAndSoftClip(t: ^testing.Test) {
+	// Default mode: exact inside [-1, 1], clamped outside.
+	var m = MustNewMixer(MixerFormat.Mono(48000), MixerLimits.Default())
+	let posBuf = MakeConstantMono(48000, 4, 0.8)
+	let negBuf = MakeConstantMono(48000, 4, -0.9)
+	_ = MustPlay(var m, posBuf, PlayOptions{ volume: 1.0 })
+	_ = MustPlay(var m, posBuf, PlayOptions{ volume: 1.0 })
+	let clamped = m.Mix(4)
+	var i: I64 = 0
+	for i < clamped.Len() {
+		AssertNear(t, clamped[i] as F64, 1.0, 1e-6, "positive clamp")
+		i += 1
+	}
+
+	_ = MustPlay(var m, negBuf, PlayOptions{ volume: 1.0 })
+	_ = MustPlay(var m, negBuf, PlayOptions{ volume: 1.0 })
+	let negClamped = m.Mix(4)
+	var j: I64 = 0
+	for j < negClamped.Len() {
+		AssertNear(t, negClamped[j] as F64, -1.0, 1e-6, "negative clamp")
+		j += 1
+	}
+
+	// Master volume scaling.
+	m.SetMasterVolume(0.25)
+	AssertNear(t, m.MasterVolume(), 0.25, 1e-9, "master volume getter")
+	_ = MustPlay(var m, posBuf, PlayOptions{ volume: 1.0 })
+	_ = MustPlay(var m, posBuf, PlayOptions{ volume: 1.0 })
+	let scaled = m.Mix(4)
+	AssertNear(t, scaled[0] as F64, 0.4, 1e-6, "master scaled dual voice")
+
+	// Smooth tanh soft-clip mode.
+	m.SetMasterVolume(1.0)
+	m.SetSoftClip(true)
+	t.Assert(m.SoftClipEnabled(), "soft clip enabled")
+	_ = MustPlay(var m, posBuf, PlayOptions{ volume: 1.0 })
+	_ = MustPlay(var m, posBuf, PlayOptions{ volume: 1.0 })
+	let soft = m.Mix(4)
+	let v = soft[0] as F64
+	t.Assert(v > 0.9 && v < 1.0, "soft clip value in (0.9, 1.0)")
+	AssertNear(t, v, SoftClipSample(1.6), 1e-5, "tanh soft clip 1.6")
+}
+
+@Test
+fun TestResample44kTo48kFrequencyAndAmplitude(t: ^testing.Test) {
+	var m = MustNewMixer(MixerFormat.Mono(48000), MixerLimits.Default())
+	let freq = 440.0
+	let src = audio.Sine(freq, 44100, 44100, 0.8)
+	_ = MustPlay(var m, src, PlayOptions{ volume: 1.0 })
+	let nOut: I64 = 4800
+	let out = m.Mix(nOut)
+	t.Equal(out.Len(), nOut)
+
+	// Measure peak amplitude and rising zero-crossing frequency.
+	var peak = 0.0
+	var crossings: I64 = 0
+	var i: I64 = 0
+	for i < nOut {
+		let cur = out[i] as F64
+		let a = math.Abs(cur)
+		if a > peak {
+			peak = a
+		}
+		if i > 0 {
+			let prev = out[i - 1] as F64
+			if prev < 0.0 && cur >= 0.0 {
+				crossings += 1
+			}
+		}
+		i += 1
+	}
+	// Linear interpolation slightly attenuates high freqs; at 440Hz/44.1kHz it's ~0.9995x.
+	AssertNear(t, peak, 0.8, 0.01, "resampled peak amplitude")
+	let estFreq = crossings as F64 * (48000.0 / nOut as F64)
+	AssertNear(t, estFreq, 440.0, 12.0, "resampled estimated frequency")
+}
+
+@Test
+fun TestStereoPanLeftCenterRight(t: ^testing.Test) {
+	var m = MustNewMixer(MixerFormat.Stereo(48000), MixerLimits.Default())
+	let mono = MakeConstantMono(48000, 8, 0.6)
+
+	_ = MustPlay(var m, mono, PlayOptions{ pan: -1.0 })
+	let left = m.Mix(4)
+	AssertNear(t, left[0] as F64, 0.6, 1e-6, "pan -1 L")
+	AssertNear(t, left[1] as F64, 0.0, 1e-6, "pan -1 R")
+
+	var m2 = MustNewMixer(MixerFormat.Stereo(48000), MixerLimits.Default())
+	_ = MustPlay(var m2, mono, PlayOptions{ pan: 0.0 })
+	let center = m2.Mix(4)
+	AssertNear(t, center[0] as F64, 0.6, 1e-6, "pan 0 L")
+	AssertNear(t, center[1] as F64, 0.6, 1e-6, "pan 0 R")
+
+	var m3 = MustNewMixer(MixerFormat.Stereo(48000), MixerLimits.Default())
+	let v3 = MustPlay(var m3, mono, PlayOptions{ pan: -0.5 })
+	t.Assert(m3.SetPan(v3, 1.0), "SetPan valid")
+	let right = m3.Mix(4)
+	AssertNear(t, right[0] as F64, 0.0, 1e-6, "pan +1 L")
+	AssertNear(t, right[1] as F64, 0.6, 1e-6, "pan +1 R")
+	t.Assert(!m3.SetPan(99999, 0.0), "SetPan unknown")
+	t.Assert(!m3.SetPan(v3, 0.0 / 0.0), "SetPan NaN")
+}
+
+@Test
+fun TestFadeInAndFadeOutEnvelopes(t: ^testing.Test) {
+	var m = MustNewMixer(MixerFormat.Mono(48000), MixerLimits.Default())
+	let clip = MakeConstantMono(48000, 10, 1.0)
+	_ = MustPlay(var m, clip, PlayOptions{ fadeInFrames: 4; fadeOutFrames: 4 })
+	let out = m.Mix(10)
+	t.Equal(out.Len(), 10)
+	// Fade in: elapsed 0,1,2,3 -> 0.0, 0.25, 0.5, 0.75
+	AssertNear(t, out[0] as F64, 0.0, 1e-6, "fade-in 0")
+	AssertNear(t, out[1] as F64, 0.25, 1e-6, "fade-in 1")
+	AssertNear(t, out[2] as F64, 0.5, 1e-6, "fade-in 2")
+	AssertNear(t, out[3] as F64, 0.75, 1e-6, "fade-in 3")
+	// Sustain: frames 4, 5, 6 -> 1.0
+	AssertNear(t, out[4] as F64, 1.0, 1e-6, "sustain 4")
+	AssertNear(t, out[5] as F64, 1.0, 1e-6, "sustain 5")
+	AssertNear(t, out[6] as F64, 1.0, 1e-6, "sustain 6")
+	// Fade out: remaining 3,2,1 -> 0.75, 0.5, 0.25
+	AssertNear(t, out[7] as F64, 0.75, 1e-6, "fade-out 7")
+	AssertNear(t, out[8] as F64, 0.5, 1e-6, "fade-out 8")
+	AssertNear(t, out[9] as F64, 0.25, 1e-6, "fade-out 9")
+	t.Equal(m.ActiveVoices(), 0)
+}
+
+@Test
+fun TestLoopWrapSameRateAndResampled(t: ^testing.Test) {
+	// Same-rate exact loop wrap.
+	var m = MustNewMixer(MixerFormat.Mono(48000), MixerLimits.Default())
+	let pattern = MakeMonoBuf(48000, [0.1, 0.2, 0.3, 0.4])
+	let v = MustPlay(var m, pattern, PlayOptions{ looping: true })
+	let out1 = m.Mix(6)
+	let out2 = m.Mix(4)
+	t.Equal(m.ActiveVoices(), 1)
+	AssertNear(t, out1[0] as F64, 0.1, 1e-6, "loop 0")
+	AssertNear(t, out1[3] as F64, 0.4, 1e-6, "loop 3")
+	AssertNear(t, out1[4] as F64, 0.1, 1e-6, "loop wrap 4")
+	AssertNear(t, out1[5] as F64, 0.2, 1e-6, "loop wrap 5")
+	// Position persists across separate Mix calls.
+	AssertNear(t, out2[0] as F64, 0.3, 1e-6, "loop cont 0")
+	AssertNear(t, out2[1] as F64, 0.4, 1e-6, "loop cont 1")
+	AssertNear(t, out2[2] as F64, 0.1, 1e-6, "loop cont 2")
+	AssertNear(t, out2[3] as F64, 0.2, 1e-6, "loop cont 3")
+	t.Assert(m.Stop(v), "Stop active voice")
+	t.Assert(!m.Stop(v), "Stop already stopped voice")
+	t.Equal(m.ActiveVoices(), 0)
+
+	// Resampled loop wrap (24k -> 48k, step=0.5).
+	var m2 = MustNewMixer(MixerFormat.Mono(48000), MixerLimits.Default())
+	let p2 = MakeMonoBuf(24000, [0.0, 1.0])
+	_ = MustPlay(var m2, p2, PlayOptions{ looping: true })
+	let r = m2.Mix(6)
+	AssertNear(t, r[0] as F64, 0.0, 1e-6, "resamp loop 0")
+	AssertNear(t, r[1] as F64, 0.5, 1e-6, "resamp loop 1")
+	AssertNear(t, r[2] as F64, 1.0, 1e-6, "resamp loop 2")
+	AssertNear(t, r[3] as F64, 0.5, 1e-6, "resamp loop seam wrap")
+	AssertNear(t, r[4] as F64, 0.0, 1e-6, "resamp loop 4")
+	AssertNear(t, r[5] as F64, 0.5, 1e-6, "resamp loop 5")
+}
+
+@Test
+fun TestDistanceAttenuation2D(t: ^testing.Test) {
+	var m = MustNewMixer(MixerFormat.Mono(48000), MixerLimits.Default())
+	let unit = MakeConstantMono(48000, 16, 1.0)
+	let v = MustPlay(var m, unit, PlayOptions{ spatial: true; x: 3.0; y: 4.0 })
+	// Distance = sqrt(9+16) = 5 -> attenuation = 1 / (1 + 5) = 1/6.
+	let o1 = m.Mix(2)
+	AssertNear(t, o1[0] as F64, 1.0 / 6.0, 1e-6, "atten at (3,4)")
+
+	// Move voice to listener -> distance = 0 -> attenuation = 1.0.
+	t.Assert(m.SetPosition(v, 0.0, 0.0), "SetPosition valid")
+	let o2 = m.Mix(2)
+	AssertNear(t, o2[0] as F64, 1.0, 1e-6, "atten at (0,0)")
+
+	// Move listener to (0, 3) -> distance = 3 -> attenuation = 1/4.
+	m.SetListenerPosition(0.0, 3.0)
+	let o3 = m.Mix(2)
+	AssertNear(t, o3[0] as F64, 0.25, 1e-6, "atten after listener move")
+
+	// Reject non-finite coords.
+	t.Assert(!m.SetPosition(v, 0.0 / 0.0, 1.0), "SetPosition NaN")
+	t.Assert(!m.SetPosition(99999, 1.0, 1.0), "SetPosition unknown")
+}
+
+@Test
+fun TestMaxVoicesBoundaryAndAdversarialInputs(t: ^testing.Test) {
+	// Invalid mixer format & config.
+	match Mixer.New(MixerFormat{ sampleRate: 0; channels: 2 }, MixerLimits.Default()) {
+		.Ok(_) => t.Fail("expected InvalidFormat for sampleRate 0")
+		.Err(e) => t.Equal(e.kind.Name(), "InvalidFormat")
+	}
+	match Mixer.New(MixerFormat{ sampleRate: 48000; channels: 3 }, MixerLimits.Default()) {
+		.Ok(_) => t.Fail("expected InvalidFormat for channels 3")
+		.Err(e) => t.Equal(e.kind.Name(), "InvalidFormat")
+	}
+	match Mixer.New(MixerFormat.Stereo(48000), MixerLimits{ maxVoices: 0; maxFramesPerMix: 256 }) {
+		.Ok(_) => t.Fail("expected InvalidConfig for maxVoices 0")
+		.Err(e) => t.Equal(e.kind.Name(), "InvalidConfig")
+	}
+	match Mixer.New(MixerFormat.Stereo(48000), MixerLimits{ maxVoices: 4; maxFramesPerMix: -1 }) {
+		.Ok(_) => t.Fail("expected InvalidConfig for maxFramesPerMix -1")
+		.Err(e) => t.Equal(e.kind.Name(), "InvalidConfig")
+	}
+
+	// Exact maxVoices and maxVoices + 1 rejection.
+	var m = MustNewMixer(MixerFormat.Mono(48000), MixerLimits{ maxVoices: 4; maxFramesPerMix: 8 })
+	let tone = MakeConstantMono(48000, 16, 0.1)
+	let v1 = MustPlay(var m, tone, PlayOptions.Default())
+	_ = MustPlay(var m, tone, PlayOptions.Default())
+	_ = MustPlay(var m, tone, PlayOptions.Default())
+	_ = MustPlay(var m, tone, PlayOptions.Default())
+	t.Equal(m.ActiveVoices(), 4)
+	match m.Play(tone, PlayOptions.Default()) {
+		.Ok(_) => t.Fail("expected MaxVoices on maxVoices+1")
+		.Err(e) => t.Equal(e.kind.Name(), "MaxVoices")
+	}
+	t.Assert(m.Stop(v1), "Stop frees slot")
+	t.Equal(m.ActiveVoices(), 3)
+	_ = MustPlay(var m, tone, PlayOptions.Default())
+	t.Equal(m.ActiveVoices(), 4)
+
+	// Frames clamp to maxFramesPerMix and negative frames return empty.
+	let empty = m.Mix(-5)
+	t.Equal(empty.Len(), 0)
+	let capped = m.Mix(999999)
+	t.Equal(capped.Len(), 8)
+
+	// NaN / Inf samples in input buffer are sanitized to finite [-1, 1].
+	var m2 = MustNewMixer(MixerFormat.Mono(48000), MixerLimits.Default())
+	let nanVal = 0.0 / 0.0
+	let infVal = 1.0 / 0.0
+	let ninfVal = -1.0 / 0.0
+	let badBuf = MakeMonoBuf(48000, [nanVal, infVal, ninfVal, 0.25])
+	_ = MustPlay(var m2, badBuf, PlayOptions.Default())
+	let sanitized = m2.Mix(4)
+	t.Assert(IsFinite(sanitized[0] as F64), "NaN sanitized to finite")
+	AssertNear(t, sanitized[0] as F64, 0.0, 1e-6, "NaN sanitized")
+	AssertNear(t, sanitized[1] as F64, 1.0, 1e-6, "+Inf clamped")
+	AssertNear(t, sanitized[2] as F64, -1.0, 1e-6, "-Inf clamped")
+	AssertNear(t, sanitized[3] as F64, 0.25, 1e-6, "normal after NaN/Inf")
+
+	// Invalid PlayOptions rejected.
+	match m2.Play(tone, PlayOptions{ volume: -0.1 }) {
+		.Ok(_) => t.Fail("expected InvalidConfig for negative volume")
+		.Err(e) => t.Equal(e.kind.Name(), "InvalidConfig")
+	}
+	match m2.Play(tone, PlayOptions{ fadeInFrames: -1 }) {
+		.Ok(_) => t.Fail("expected InvalidConfig for negative fadeInFrames")
+		.Err(e) => t.Equal(e.kind.Name(), "InvalidConfig")
+	}
+	match m2.Play(tone, PlayOptions{ spatial: true; x: nanVal }) {
+		.Ok(_) => t.Fail("expected InvalidConfig for NaN spatial coord")
+		.Err(e) => t.Equal(e.kind.Name(), "InvalidConfig")
+	}
+
+	// Empty AudioBuffer is handled cleanly.
+	let zeroBuf = MakeMonoBuf(48000, [])
+	_ = MustPlay(var m2, zeroBuf, PlayOptions.Default())
+	t.Equal(m2.ActiveVoices(), 0)
+
+	// External buffer mutation isolation.
+	let mutable = MakeMonoBuf(48000, [0.5, 0.5, 0.5])
+	_ = MustPlay(var m2, mutable, PlayOptions.Default())
+	mutable.samples[0] = -1.0
+	let iso = m2.Mix(3)
+	AssertNear(t, iso[0] as F64, 0.5, 1e-6, "isolated from external mutation")
+
+	// Stereo downmix to mono and mono upmix to stereo.
+	let stereo = MakeConstantStereo(48000, 2, 0.2, 0.6)
+	_ = MustPlay(var m2, stereo, PlayOptions.Default())
+	let down = m2.Mix(2)
+	AssertNear(t, down[0] as F64, 0.4, 1e-6, "stereo->mono downmix")
+}
+
+@Test
+fun TestDifferentialFastVsNaiveReference(t: ^testing.Test) {
+	var rng: U64 = 0x123456789ABCDEF0 as U64
+	let rates: List[I64] = [22050, 32000, 44100, 48000]
+	var caseIdx: I64 = 0
+	for caseIdx < 200 {
+		let srcRate = rates[(NextRand(var rng) % 4 as U64) as I64]
+		let dstRate = rates[(NextRand(var rng) % 4 as U64) as I64]
+		let srcCh: I64 = if NextRand(var rng) % 2 as U64 == 0 as U64 { 1 } else { 2 }
+		let dstCh: I64 = if NextRand(var rng) % 2 as U64 == 0 as U64 { 1 } else { 2 }
+		let srcFrames: I64 = 8 + (NextRand(var rng) % 32 as U64) as I64
+		let nOut: I64 = 12 + (NextRand(var rng) % 32 as U64) as I64
+
+		let samples: List[F64] = []
+		var s: I64 = 0
+		for s < srcFrames * srcCh {
+			samples.Push(RandSigned(var rng) * 0.9)
+			s += 1
+		}
+		let buf = if srcCh == 1 { MakeMonoBuf(srcRate, samples) } else { MakeStereoBuf(srcRate, samples) }
+		let vol = 0.1 + math.Abs(RandSigned(var rng)) * 1.2
+		let pan = RandSigned(var rng)
+
+		var m = MustNewMixer(MixerFormat{ sampleRate: dstRate; channels: dstCh }, MixerLimits.Default())
+		_ = MustPlay(var m, buf, PlayOptions{ volume: vol; pan: pan })
+		let actual = m.Mix(nOut)
+		let expected = NaiveResampleMix(buf, dstRate, dstCh, vol, pan, nOut)
+		t.Equal(actual.Len(), expected.Len())
+		var i: I64 = 0
+		for i < actual.Len() {
+			AssertNear(t, actual[i] as F64, expected[i] as F64, 1e-5, "diff case ${caseIdx} idx ${i}")
+			i += 1
+		}
+		caseIdx += 1
+	}
+}
+
+@Test
+fun TestStress64Voices1000Frames(t: ^testing.Test) {
+	var m = MustNewMixer(MixerFormat.Stereo(48000), MixerLimits{ maxVoices: 64; maxFramesPerMix: 2048 })
+	var v: I64 = 0
+	for v < 64 {
+		let rate: I64 = if v % 3 == 0 { 44100 } else { 48000 }
+		let freq = 110.0 + v as F64 * 15.0
+		let clip = audio.Sine(freq, rate, 1200, 0.05)
+		let pan = -1.0 + v as F64 / 31.5
+		_ = MustPlay(var m, clip, PlayOptions{
+			volume: 0.4
+			pan: pan
+			looping: v % 4 == 0
+			fadeInFrames: 32
+			fadeOutFrames: 64
+			spatial: v % 2 == 0
+			x: (v % 8) as F64
+			y: (v / 8) as F64
+		})
+		v += 1
+	}
+	t.Equal(m.ActiveVoices(), 64)
+	let out = m.Mix(1000)
+	t.Equal(out.Len(), 2000)
+	var nonZero = false
+	var i: I64 = 0
+	for i < out.Len() {
+		let s = out[i] as F64
+		if !IsFinite(s) || s < -1.0 || s > 1.0 {
+			t.Fail("sample ${i} out of bounds or non-finite: ${s}")
+		}
+		if math.Abs(s) > 1e-6 {
+			nonZero = true
+		}
+		i += 1
+	}
+	t.Assert(nonZero, "stress mix output non-zero")
+	// All 64 voices are still active after 1000 frames (1200 @ 48k -> 1200 frames, @ 44.1k -> ~1306 frames).
+	t.Equal(m.ActiveVoices(), 64)
+	// After 500 more frames (1500 total), only the 16 looping voices (v % 4 == 0) remain.
+	let out2 = m.Mix(500)
+	t.Equal(out2.Len(), 1000)
+	t.Equal(m.ActiveVoices(), 16)
+}
