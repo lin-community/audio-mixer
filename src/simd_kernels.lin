@@ -1,4 +1,4 @@
-//! Internal SIMD PCM mixing, gain-scaling, zeroing, and clamping kernels.
+//! Internal SIMD CPU dispatch, clamping, zeroing, and PCM accumulation kernels.
 //! Dispatches `core.simd.F32x8` on AVX2 CPUs (`core.cpu.Has(.Avx2)`),
 //! `core.simd.F32x4` directly on ARM64 NEON / x86_64 SSE4.2 (`core.cpu.Has(.Asimd)` / `.Sse42`),
 //! and falls back to exact scalar loops everywhere else.
@@ -54,6 +54,7 @@ fun ZeroF32Simd(dst: List[F32], count: I64) {
 		let z8 = simd.F32x8.Zero()
 		let z4 = simd.F32x4.Zero()
 		fixed (dst) {
+			// SAFETY: `dst` is pinned by `fixed` and `count <= dst.Len()`, so every `dp + i` store of 8 or 4 floats stays within bounds.
 			unsafe {
 				let dp = dst.AsPtr()
 				for i + 8 <= count {
@@ -69,6 +70,7 @@ fun ZeroF32Simd(dst: List[F32], count: I64) {
 	} else {
 		let z4 = simd.F32x4.Zero()
 		fixed (dst) {
+			// SAFETY: `dst` is pinned by `fixed` and `count <= dst.Len()`, so every `dp + i` store of 4 floats stays within bounds.
 			unsafe {
 				let dp = dst.AsPtr()
 				for i + 8 <= count {
@@ -114,6 +116,7 @@ fun MixAccumMonoSimd(dst: List[F32], dstOff: I64, src: List[F32], srcOff: I64, c
 		let g8 = simd.F32x8.Splat(gain)
 		let g4 = simd.F32x4.Splat(gain)
 		fixed (dst, src) {
+			// SAFETY: `dst` and `src` are pinned by `fixed`; upfront guards guarantee `dstOff + count <= dst.Len()` and `srcOff + count <= src.Len()`.
 			unsafe {
 				let dp = dst.AsPtr() + dstOff
 				let sp = src.AsPtr() + srcOff
@@ -134,6 +137,7 @@ fun MixAccumMonoSimd(dst: List[F32], dstOff: I64, src: List[F32], srcOff: I64, c
 	} else {
 		let g4 = simd.F32x4.Splat(gain)
 		fixed (dst, src) {
+			// SAFETY: `dst` and `src` are pinned by `fixed`; upfront guards guarantee `dstOff + count <= dst.Len()` and `srcOff + count <= src.Len()`.
 			unsafe {
 				let dp = dst.AsPtr() + dstOff
 				let sp = src.AsPtr() + srcOff
@@ -190,11 +194,13 @@ fun MixAccumStereoSimd(dst: List[F32], dstOff: I64, src: List[F32], srcOff: I64,
 		return
 	}
 	var gArr: Array[F32, 4] = [gainL, gainR, gainL, gainR]
+	// SAFETY: `gArr` is a stack-allocated 4-element `Array[F32, 4]`, so `gArr.AsPtr()` is valid for a 4-float `F32x4` load.
 	let g4 = unsafe { simd.F32x4.Load(gArr.AsPtr()) }
 	var k: I64 = 0
 	if HasAvx2F32() {
 		let g8 = simd.F32x8.FromHalves(g4, g4)
 		fixed (dst, src) {
+			// SAFETY: `dst` and `src` are pinned by `fixed`; upfront guards guarantee `dstOff + nSamples <= dst.Len()` and `srcOff + nSamples <= src.Len()`.
 			unsafe {
 				let dp = dst.AsPtr() + dstOff
 				let sp = src.AsPtr() + srcOff
@@ -214,6 +220,7 @@ fun MixAccumStereoSimd(dst: List[F32], dstOff: I64, src: List[F32], srcOff: I64,
 		}
 	} else {
 		fixed (dst, src) {
+			// SAFETY: `dst` and `src` are pinned by `fixed`; upfront guards guarantee `dstOff + nSamples <= dst.Len()` and `srcOff + nSamples <= src.Len()`.
 			unsafe {
 				let dp = dst.AsPtr() + dstOff
 				let sp = src.AsPtr() + srcOff
@@ -240,482 +247,4 @@ fun MixAccumStereoSimd(dst: List[F32], dstOff: I64, src: List[F32], srcOff: I64,
 		dst[dstOff + k + 1] = dst[dstOff + k + 1] + src[srcOff + k + 1] * gainR
 		k += 2
 	}
-}
-
-/// Exact scalar master gain scaling and hard clamp to `[-1.0, 1.0]` (`NaN -> 0.0`).
-@NoGC
-fun ScaleClampHardScalar(dst: List[F32], src: List[F32], count: I64, master: F32) {
-	var i: I64 = 0
-	for i < count {
-		dst[i] = ClampOutputF32(src[i] * master)
-		i += 1
-	}
-}
-
-/// SIMD master gain scaling and hard clamp into `dst[0..count]`.
-/// Uses `scaled.Sum()` to detect any `NaN` (or `+Inf + -Inf`) lane before `Min`/`Max` so that
-/// NaN sanitization matches `ClampOutput` identically on SSE2, AVX2, NEON, and WASM128.
-@NoGC
-fun ScaleClampHardSimd(dst: List[F32], src: List[F32], count: I64, master: F32) {
-	if count <= 0 || count > dst.Len() || count > src.Len() { return }
-	if count < 4 || !HasSimd128F32() {
-		ScaleClampHardScalar(dst, src, count, master)
-		return
-	}
-	let m4 = simd.F32x4.Splat(master)
-	let one4 = simd.F32x4.Splat(1.0f32)
-	let negOne4 = simd.F32x4.Splat(-1.0f32)
-	var i: I64 = 0
-	if HasAvx2F32() {
-		let m8 = simd.F32x8.Splat(master)
-		let one8 = simd.F32x8.Splat(1.0f32)
-		let negOne8 = simd.F32x8.Splat(-1.0f32)
-		fixed (dst, src) {
-			unsafe {
-				let dp = dst.AsPtr()
-				let sp = src.AsPtr()
-				for i + 8 <= count {
-					let scaled = simd.F32x8.Load(sp + i).Mul(m8)
-					let check = scaled.Sum()
-					if check == check {
-						scaled.Min(one8).Max(negOne8).Store(dp + i)
-					} else {
-						var j: I64 = 0
-						for j < 8 {
-							*(dp + i + j) = ClampOutputF32(*(sp + i + j) * master)
-							j += 1
-						}
-					}
-					i += 8
-				}
-				if i + 4 <= count {
-					let scaled = simd.F32x4.Load(sp + i).Mul(m4)
-					let check = scaled.Sum()
-					if check == check {
-						scaled.Min(one4).Max(negOne4).Store(dp + i)
-					} else {
-						var j: I64 = 0
-						for j < 4 {
-							*(dp + i + j) = ClampOutputF32(*(sp + i + j) * master)
-							j += 1
-						}
-					}
-					i += 4
-				}
-			}
-		}
-	} else {
-		fixed (dst, src) {
-			unsafe {
-				let dp = dst.AsPtr()
-				let sp = src.AsPtr()
-				for i + 4 <= count {
-					let scaled = simd.F32x4.Load(sp + i).Mul(m4)
-					let check = scaled.Sum()
-					if check == check {
-						scaled.Min(one4).Max(negOne4).Store(dp + i)
-					} else {
-						var j: I64 = 0
-						for j < 4 {
-							*(dp + i + j) = ClampOutputF32(*(sp + i + j) * master)
-							j += 1
-						}
-					}
-					i += 4
-				}
-			}
-		}
-	}
-	for i < count {
-		dst[i] = ClampOutputF32(src[i] * master)
-		i += 1
-	}
-}
-
-/// Scales and hard-clamps `src[0..count]` directly into a newly sized `List[F32]`.
-/// Uses `F32x8` (AVX2) or `F32x4` (NEON/SSE2) SIMD with exact NaN sanitization and scalar fallback.
-fun ScaleClampHardToList(src: List[F32], count: I64, master: F32) -> List[F32] {
-	let out: List[F32] = List[F32].WithCapacity(count)
-	if count <= 0 || count > src.Len() { return out }
-	if count < 4 || !HasSimd128F32() {
-		var i: I64 = 0
-		for i < count {
-			out.Push(ClampOutputF32(src[i] * master))
-			i += 1
-		}
-		return out
-	}
-	let m4 = simd.F32x4.Splat(master)
-	let one4 = simd.F32x4.Splat(1.0f32)
-	let negOne4 = simd.F32x4.Splat(-1.0f32)
-	var i: I64 = 0
-	var tmp: Array[F32, 4] = Array.Zero()
-	if HasAvx2F32() {
-		let m8 = simd.F32x8.Splat(master)
-		let one8 = simd.F32x8.Splat(1.0f32)
-		let negOne8 = simd.F32x8.Splat(-1.0f32)
-		fixed (src) {
-			unsafe {
-				let sp = src.AsPtr()
-				for i + 8 <= count {
-					let scaled = simd.F32x8.Load(sp + i).Mul(m8)
-					let check = scaled.Sum()
-					if check == check {
-						let c = scaled.Min(one8).Max(negOne8)
-						out.Push(c.lo.x0)
-						out.Push(c.lo.x1)
-						out.Push(c.lo.x2)
-						out.Push(c.lo.x3)
-						out.Push(c.hi.x0)
-						out.Push(c.hi.x1)
-						out.Push(c.hi.x2)
-						out.Push(c.hi.x3)
-					} else {
-						var j: I64 = 0
-						for j < 8 {
-							out.Push(ClampOutputF32(*(sp + i + j) * master))
-							j += 1
-						}
-					}
-					i += 8
-				}
-				if i + 4 <= count {
-					let scaled = simd.F32x4.Load(sp + i).Mul(m4)
-					let check = scaled.Sum()
-					if check == check {
-						scaled.Min(one4).Max(negOne4).Store(tmp.AsPtr())
-						out.Push(tmp[0])
-						out.Push(tmp[1])
-						out.Push(tmp[2])
-						out.Push(tmp[3])
-					} else {
-						var j: I64 = 0
-						for j < 4 {
-							out.Push(ClampOutputF32(*(sp + i + j) * master))
-							j += 1
-						}
-					}
-					i += 4
-				}
-			}
-		}
-	} else {
-		var tmp2: Array[F32, 4] = Array.Zero()
-		fixed (src) {
-			unsafe {
-				let sp = src.AsPtr()
-				for i + 8 <= count {
-					let s0 = simd.F32x4.Load(sp + i).Mul(m4)
-					let s1 = simd.F32x4.Load(sp + i + 4).Mul(m4)
-					let check = s0.Add(s1).Sum()
-					if check == check {
-						s0.Min(one4).Max(negOne4).Store(tmp.AsPtr())
-						s1.Min(one4).Max(negOne4).Store(tmp2.AsPtr())
-						out.Push(tmp[0])
-						out.Push(tmp[1])
-						out.Push(tmp[2])
-						out.Push(tmp[3])
-						out.Push(tmp2[0])
-						out.Push(tmp2[1])
-						out.Push(tmp2[2])
-						out.Push(tmp2[3])
-					} else {
-						var j: I64 = 0
-						for j < 8 {
-							out.Push(ClampOutputF32(*(sp + i + j) * master))
-							j += 1
-						}
-					}
-					i += 8
-				}
-				if i + 4 <= count {
-					let scaled = simd.F32x4.Load(sp + i).Mul(m4)
-					let check = scaled.Sum()
-					if check == check {
-						scaled.Min(one4).Max(negOne4).Store(tmp.AsPtr())
-						out.Push(tmp[0])
-						out.Push(tmp[1])
-						out.Push(tmp[2])
-						out.Push(tmp[3])
-					} else {
-						var j: I64 = 0
-						for j < 4 {
-							out.Push(ClampOutputF32(*(sp + i + j) * master))
-							j += 1
-						}
-					}
-					i += 4
-				}
-			}
-		}
-	}
-	for i < count {
-		out.Push(ClampOutputF32(src[i] * master))
-		i += 1
-	}
-	out
-}
-
-/// Scales `src[0..count]` by `master` using SIMD `F32x8`/`F32x4`, then applies smooth `tanh` soft clipping.
-fun ScaleSoftClipToList(src: List[F32], count: I64, master: F32) -> List[F32] {
-	let out: List[F32] = List[F32].WithCapacity(count)
-	if count <= 0 || count > src.Len() { return out }
-	if count < 4 || !HasSimd128F32() {
-		var i: I64 = 0
-		for i < count {
-			out.Push(SoftClipSample((src[i] * master) as F64) as F32)
-			i += 1
-		}
-		return out
-	}
-	let m4 = simd.F32x4.Splat(master)
-	var i: I64 = 0
-	if HasAvx2F32() {
-		let m8 = simd.F32x8.Splat(master)
-		fixed (src) {
-			unsafe {
-				let sp = src.AsPtr()
-				for i + 8 <= count {
-					let s = simd.F32x8.Load(sp + i).Mul(m8)
-					out.Push(SoftClipSample(s.lo.x0 as F64) as F32)
-					out.Push(SoftClipSample(s.lo.x1 as F64) as F32)
-					out.Push(SoftClipSample(s.lo.x2 as F64) as F32)
-					out.Push(SoftClipSample(s.lo.x3 as F64) as F32)
-					out.Push(SoftClipSample(s.hi.x0 as F64) as F32)
-					out.Push(SoftClipSample(s.hi.x1 as F64) as F32)
-					out.Push(SoftClipSample(s.hi.x2 as F64) as F32)
-					out.Push(SoftClipSample(s.hi.x3 as F64) as F32)
-					i += 8
-				}
-				if i + 4 <= count {
-					let s = simd.F32x4.Load(sp + i).Mul(m4)
-					out.Push(SoftClipSample(s.x0 as F64) as F32)
-					out.Push(SoftClipSample(s.x1 as F64) as F32)
-					out.Push(SoftClipSample(s.x2 as F64) as F32)
-					out.Push(SoftClipSample(s.x3 as F64) as F32)
-					i += 4
-				}
-			}
-		}
-	} else {
-		var tmp: Array[F32, 4] = Array.Zero()
-		fixed (src) {
-			unsafe {
-				let sp = src.AsPtr()
-				for i + 4 <= count {
-					simd.F32x4.Load(sp + i).Mul(m4).Store(tmp.AsPtr())
-					out.Push(SoftClipSample(tmp[0] as F64) as F32)
-					out.Push(SoftClipSample(tmp[1] as F64) as F32)
-					out.Push(SoftClipSample(tmp[2] as F64) as F32)
-					out.Push(SoftClipSample(tmp[3] as F64) as F32)
-					i += 4
-				}
-			}
-		}
-	}
-	for i < count {
-		out.Push(SoftClipSample((src[i] * master) as F64) as F32)
-		i += 1
-	}
-	out
-}
-
-/// Exact scalar stereo-to-stereo linear resampling accumulate.
-@NoGC
-fun MixResampleStereoScalar(dst: List[F32], src: List[F32], srcFrames: I64, nFrames: I64, startPos: F64, rateStep: F64, gainL: F32, gainR: F32, looping: Bool) -> F64 {
-	var pos = startPos
-	let srcFramesF = srcFrames as F64
-	var f: I64 = 0
-	for f < nFrames {
-		if pos >= srcFramesF {
-			if looping {
-				pos = WrapPosition(pos, srcFramesF)
-			} else {
-				return pos
-			}
-		}
-		let idx = pos as I64
-		let frac = (pos - idx as F64) as F32
-		let nextIdx = if idx + 1 < srcFrames {
-			idx + 1
-		} else if looping {
-			0
-		} else {
-			idx
-		}
-		let b0 = idx * 2
-		let b1 = nextIdx * 2
-		let l0 = src[b0]
-		let r0 = src[b0 + 1]
-		let sL = l0 + (src[b1] - l0) * frac
-		let sR = r0 + (src[b1 + 1] - r0) * frac
-		let outIdx = f * 2
-		dst[outIdx] = dst[outIdx] + sL * gainL
-		dst[outIdx + 1] = dst[outIdx + 1] + sR * gainR
-		pos = pos + rateStep
-		f += 1
-	}
-	pos
-}
-
-/// SIMD stereo-to-stereo linear resampling accumulate (2 frames per `F32x4` step).
-@NoGC
-fun MixResampleStereoSimd(dst: List[F32], src: List[F32], srcFrames: I64, nFrames: I64, startPos: F64, rateStep: F64, gainL: F32, gainR: F32, looping: Bool) -> F64 {
-	if nFrames <= 0 || srcFrames <= 0 { return startPos }
-	if nFrames * 2 > dst.Len() || srcFrames * 2 > src.Len() { return startPos }
-	if nFrames < 2 || !HasSimd128F32() {
-		return MixResampleStereoScalar(dst, src, srcFrames, nFrames, startPos, rateStep, gainL, gainR, looping)
-	}
-	let srcFramesF = srcFrames as F64
-	let safeEnd = srcFramesF - 1.0
-	var gArr: Array[F32, 4] = [gainL, gainR, gainL, gainR]
-	let g4 = unsafe { simd.F32x4.Load(gArr.AsPtr()) }
-	var v0Arr: Array[F32, 4] = Array.Zero()
-	var v1Arr: Array[F32, 4] = Array.Zero()
-	var frArr: Array[F32, 4] = Array.Zero()
-	var pos = startPos
-	var f: I64 = 0
-	fixed (dst, src) {
-		unsafe {
-			let dp = dst.AsPtr()
-			let sp = src.AsPtr()
-			let p0Ptr = v0Arr.AsPtr()
-			let p1Ptr = v1Arr.AsPtr()
-			let pFrPtr = frArr.AsPtr()
-			for f + 2 <= nFrames {
-				var p0 = pos
-				var p1 = p0 + rateStep
-				if p0 >= 0.0 && p1 < safeEnd && p1 >= 0.0 {
-					let i0 = p0 as I64
-					let i1 = p1 as I64
-					let fr0 = (p0 - i0 as F64) as F32
-					let fr1 = (p1 - i1 as F64) as F32
-					let b0 = i0 * 2
-					let b1 = i1 * 2
-					v0Arr[0] = *(sp + b0)
-					v0Arr[1] = *(sp + b0 + 1)
-					v0Arr[2] = *(sp + b1)
-					v0Arr[3] = *(sp + b1 + 1)
-					v1Arr[0] = *(sp + b0 + 2)
-					v1Arr[1] = *(sp + b0 + 3)
-					v1Arr[2] = *(sp + b1 + 2)
-					v1Arr[3] = *(sp + b1 + 3)
-					frArr[0] = fr0
-					frArr[1] = fr0
-					frArr[2] = fr1
-					frArr[3] = fr1
-					let v0 = simd.F32x4.Load(p0Ptr)
-					let v1 = simd.F32x4.Load(p1Ptr)
-					let fracV = simd.F32x4.Load(pFrPtr)
-					let interp = v1.Sub(v0).Fma(fracV, v0)
-					let outIdx = f * 2
-					let cur = simd.F32x4.Load(dp + outIdx)
-					interp.Fma(g4, cur).Store(dp + outIdx)
-					pos = p1 + rateStep
-					f += 2
-					continue
-				}
-				if p0 >= srcFramesF {
-					if looping {
-						p0 = WrapPosition(p0, srcFramesF)
-					} else {
-						return p0
-					}
-				}
-				p1 = p0 + rateStep
-				if p1 >= srcFramesF {
-					if looping {
-						p1 = WrapPosition(p1, srcFramesF)
-					} else {
-						let idx = p0 as I64
-						let frac = (p0 - idx as F64) as F32
-						let nextIdx = if idx + 1 < srcFrames { idx + 1 } else { idx }
-						let b0 = idx * 2
-						let b1 = nextIdx * 2
-						let l0 = *(sp + b0)
-						let r0 = *(sp + b0 + 1)
-						let sL = l0 + (*(sp + b1) - l0) * frac
-						let sR = r0 + (*(sp + b1 + 1) - r0) * frac
-						let outIdx = f * 2
-						*(dp + outIdx) = *(dp + outIdx) + sL * gainL
-						*(dp + outIdx + 1) = *(dp + outIdx + 1) + sR * gainR
-						return p1
-					}
-				}
-				let i0 = p0 as I64
-				let i1 = p1 as I64
-				let fr0 = (p0 - i0 as F64) as F32
-				let fr1 = (p1 - i1 as F64) as F32
-				let n0 = if i0 + 1 < srcFrames {
-					i0 + 1
-				} else if looping {
-					0
-				} else {
-					i0
-				}
-				let n1 = if i1 + 1 < srcFrames {
-					i1 + 1
-				} else if looping {
-					0
-				} else {
-					i1
-				}
-				let b0 = i0 * 2
-				let nb0 = n0 * 2
-				let b1 = i1 * 2
-				let nb1 = n1 * 2
-				v0Arr[0] = *(sp + b0)
-				v0Arr[1] = *(sp + b0 + 1)
-				v0Arr[2] = *(sp + b1)
-				v0Arr[3] = *(sp + b1 + 1)
-				v1Arr[0] = *(sp + nb0)
-				v1Arr[1] = *(sp + nb0 + 1)
-				v1Arr[2] = *(sp + nb1)
-				v1Arr[3] = *(sp + nb1 + 1)
-				frArr[0] = fr0
-				frArr[1] = fr0
-				frArr[2] = fr1
-				frArr[3] = fr1
-				let v0 = simd.F32x4.Load(p0Ptr)
-				let v1 = simd.F32x4.Load(p1Ptr)
-				let fracV = simd.F32x4.Load(pFrPtr)
-				let interp = v1.Sub(v0).Fma(fracV, v0)
-				let outIdx = f * 2
-				let cur = simd.F32x4.Load(dp + outIdx)
-				interp.Fma(g4, cur).Store(dp + outIdx)
-				pos = p1 + rateStep
-				f += 2
-			}
-		}
-	}
-	for f < nFrames {
-		if pos >= srcFramesF {
-			if looping {
-				pos = WrapPosition(pos, srcFramesF)
-			} else {
-				return pos
-			}
-		}
-		let idx = pos as I64
-		let frac = (pos - idx as F64) as F32
-		let nextIdx = if idx + 1 < srcFrames {
-			idx + 1
-		} else if looping {
-			0
-		} else {
-			idx
-		}
-		let b0 = idx * 2
-		let b1 = nextIdx * 2
-		let l0 = src[b0]
-		let r0 = src[b0 + 1]
-		let sL = l0 + (src[b1] - l0) * frac
-		let sR = r0 + (src[b1 + 1] - r0) * frac
-		let outIdx = f * 2
-		dst[outIdx] = dst[outIdx] + sL * gainL
-		dst[outIdx + 1] = dst[outIdx + 1] + sR * gainR
-		pos = pos + rateStep
-		f += 1
-	}
-	pos
 }

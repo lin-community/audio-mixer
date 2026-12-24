@@ -68,8 +68,8 @@ jobs:
             echo "non-test source violates pure-Lin boundary"
             exit 1
           fi
-          if grep -rnE '\bunsafe\b' src --include='*.lin' --exclude='*_test.lin' --exclude='*_bench_test.lin' --exclude='simd_kernels.lin'; then
-            echo "unexpected unsafe outside private simd_kernels.lin"
+          if grep -rnE '\bunsafe\b' src --include='*.lin' --exclude='*_test.lin' --exclude='*_bench_test.lin' --exclude='simd_kernels.lin' --exclude='simd_scale.lin' --exclude='simd_resample.lin'; then
+            echo "unexpected unsafe outside private simd_*.lin kernels"
             exit 1
           fi
           if grep -rnE '^\s*(pub\b.*\bunsafe\b|\bunsafe\b.*\bpub\b)' src --include='*.lin'; then

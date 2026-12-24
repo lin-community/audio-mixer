@@ -1,0 +1,83 @@
+//! Example: Mix a multi-voice chiptune loop (square lead, triangle bass,
+//! sawtooth harmony, and white-noise hi-hat) into stereo 48 kHz PCM.
+//!
+//! Check from the package root:
+//!   lin check --deny-warnings examples/chiptune_mix.lin
+
+import audio
+import core.math
+// WORKAROUND(lin): see LIN_ISSUES.md #ISSUE-081 (`import audio_mixer` fails with PKG009 for hyphenated package names in Lin 0.21.0); use `import src as audio_mixer`.
+import src as audio_mixer
+
+fun MustPlay(var m: audio_mixer.Mixer, buf: audio.AudioBuffer, opts: audio_mixer.PlayOptions) -> I64 {
+	match m.Play(buf, opts) {
+		.Ok(id) => id
+		.Err(e) => panic "Mixer.Play failed: ${e.Message()}"
+	}
+}
+
+pub fun Main() -> I64 {
+	var mixer = match audio_mixer.Mixer.New(audio_mixer.MixerFormat.Stereo(48000), audio_mixer.MixerLimits{ maxVoices: 8; maxFramesPerMix: 4096 }) {
+		.Ok(m) => m
+		.Err(e) => {
+			Println("Mixer.New failed: ${e.Message()}")
+			return 1
+		}
+	}
+	mixer.SetMasterVolume(0.85)
+	mixer.SetSoftClip(true)
+	mixer.SetListenerPosition(0.0, 0.0)
+
+	// Synthesize four classic chiptune voices at mixed sample rates (44.1 kHz & 48 kHz).
+	let lead = audio.Square(523.25, 44100, 4410, 0.35)
+	let bass = audio.Triangle(130.81, 48000, 4800, 0.45)
+	let harmony = audio.Sawtooth(329.63, 44100, 4410, 0.25)
+	let hat = audio.WhiteNoise(48000, 960, 0.2, 0xC0FFEE1234u64)
+
+	let vLead = MustPlay(var mixer, lead, audio_mixer.PlayOptions{
+		volume: 0.9
+		pan: -0.35
+		looping: true
+		fadeInFrames: 64
+	})
+	let vBass = MustPlay(var mixer, bass, audio_mixer.PlayOptions{ volume: 1.0; pan: 0.0; looping: true })
+	let vHarmony = MustPlay(var mixer, harmony, audio_mixer.PlayOptions{
+		volume: 0.65
+		pan: 0.45
+		looping: true
+		spatial: true
+		x: 1.5
+		y: 0.5
+	})
+	_ = MustPlay(var mixer, hat, audio_mixer.PlayOptions{ volume: 0.5; pan: 0.2; fadeOutFrames: 240 })
+
+	// Mix two 512-frame stereo blocks (~21.3 ms total at 48 kHz).
+	let block1 = mixer.Mix(512)
+	_ = mixer.SetPan(vLead, 0.35)
+	_ = mixer.SetPosition(vHarmony, 0.5, 0.0)
+	let block2 = mixer.Mix(512)
+
+	var peak = 0.0
+	var i: I64 = 0
+	for i < block1.Len() {
+		let a = math.Abs(block1[i] as F64)
+		if a > peak {
+			peak = a
+		}
+		i += 1
+	}
+	i = 0
+	for i < block2.Len() {
+		let a = math.Abs(block2[i] as F64)
+		if a > peak {
+			peak = a
+		}
+		i += 1
+	}
+
+	Println("chiptune blocks=${block1.Len()}+${block2.Len()} samples, active=${mixer.ActiveVoices()}, peak=${peak}")
+	_ = mixer.Stop(vLead)
+	_ = mixer.Stop(vBass)
+	_ = mixer.Stop(vHarmony)
+	0
+}
