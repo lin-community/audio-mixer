@@ -64,7 +64,15 @@ jobs:
         if: runner.os == 'Linux'
         shell: bash
         run: |
-          if grep -rnE 'std\.ffi|core\.ffi|@Extern|@Link|curl|stty|\bunsafe\b' src --include='*.lin' --exclude='*_test.lin' --exclude='*_bench_test.lin'; then
+          if grep -rnE 'std\.ffi|core\.ffi|@Extern|@Link|curl|stty' src --include='*.lin' --exclude='*_test.lin' --exclude='*_bench_test.lin'; then
             echo "non-test source violates pure-Lin boundary"
+            exit 1
+          fi
+          if grep -rnE '\bunsafe\b' src --include='*.lin' --exclude='*_test.lin' --exclude='*_bench_test.lin' --exclude='simd_kernels.lin'; then
+            echo "unexpected unsafe outside private simd_kernels.lin"
+            exit 1
+          fi
+          if grep -rnE 'pub.*unsafe|unsafe.*pub' src --include='*.lin'; then
+            echo "public API must never expose unsafe"
             exit 1
           fi
