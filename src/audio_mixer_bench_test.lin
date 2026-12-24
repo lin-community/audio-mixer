@@ -92,3 +92,52 @@ fun BenchMix32Voices256(b: ^testing.Bench) {
 		b.Keep(out[0])
 	})
 }
+
+@Bench
+fun BenchSimdMixAccumStereo512(b: ^testing.Bench) {
+	let n: I64 = 512
+	let dst: List[F32] = List[F32].WithCapacity(n * 2)
+	let src: List[F32] = List[F32].WithCapacity(n * 2)
+	var i: I64 = 0
+	for i < n * 2 {
+		dst.Push(0.0f32)
+		src.Push((i % 97) as F32 * 0.01f32)
+		i += 1
+	}
+	b.SetBytes(n * 2 * 4)
+	b.Iter(() => {
+		MixAccumStereoSimd(dst, 0, src, 0, n, 0.75f32, 0.5f32)
+		b.Keep(dst[0])
+	})
+}
+
+@Bench
+fun BenchSimdScaleClampHard1024(b: ^testing.Bench) {
+	let n: I64 = 1024
+	let dst: List[F32] = List[F32].WithCapacity(n)
+	let src: List[F32] = List[F32].WithCapacity(n)
+	var i: I64 = 0
+	for i < n {
+		dst.Push(0.0f32)
+		src.Push((i % 200 - 100) as F32 * 0.015f32)
+		i += 1
+	}
+	b.SetBytes(n * 4)
+	b.Iter(() => {
+		ScaleClampHardSimd(dst, src, n, 1.25f32)
+		b.Keep(dst[0])
+	})
+}
+
+@Bench
+fun BenchMixSoftClip512(b: ^testing.Bench) {
+	let m = box MustBenchMixer(MixerFormat.Stereo(48000), MixerLimits.Default())
+	m.SetSoftClip(true)
+	let clip = MakeBenchStereo(48000, 1024, 440.0)
+	_ = MustBenchPlay(m, clip, PlayOptions{ volume: 1.5; pan: -0.25; looping: true })
+	b.SetBytes(512 * 2 * 4)
+	b.Iter(() => {
+		let out = m.Mix(512)
+		b.Keep(out[0])
+	})
+}

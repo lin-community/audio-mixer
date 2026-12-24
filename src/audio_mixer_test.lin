@@ -561,3 +561,200 @@ fun TestStress64Voices1000Frames(t: ^testing.Test) {
 	t.Equal(out2.Len(), 1000)
 	t.Equal(m.ActiveVoices(), 16)
 }
+
+fun MakeZeroF32List(n: I64) -> List[F32] {
+	let out: List[F32] = List[F32].WithCapacity(n)
+	var i: I64 = 0
+	for i < n {
+		out.Push(0.0f32)
+		i += 1
+	}
+	out
+}
+
+fun CloneF32List(src: List[F32]) -> List[F32] {
+	let out: List[F32] = List[F32].WithCapacity(src.Len())
+	var i: I64 = 0
+	for i < src.Len() {
+		out.Push(src[i])
+		i += 1
+	}
+	out
+}
+
+fun AssertF32SliceNear(t: ^testing.Test, actual: List[F32], expected: List[F32], eps: F64, label: String) {
+	t.Equal(actual.Len(), expected.Len())
+	var i: I64 = 0
+	for i < actual.Len() {
+		let a = actual[i] as F64
+		let e = expected[i] as F64
+		t.Assert(IsFinite(a) == IsFinite(e), "${label}[${i}]: finiteness mismatch (actual=${a}, expected=${e})")
+		if IsFinite(a) && IsFinite(e) {
+			let diff = math.Abs(a - e)
+			t.Assert(diff <= eps, "${label}[${i}]: expected ${e}, got ${a} (diff ${diff} > ${eps})")
+		} else {
+			t.Assert(a == e, "${label}[${i}]: expected ${e}, got ${a}")
+		}
+		i += 1
+	}
+}
+
+@Test
+fun TestDifferentialSimdKernelsVsScalar256(t: ^testing.Test) {
+	var rng: U64 = 0x9E3779B97F4A7C15u64
+	let rates: List[I64] = [22050, 32000, 44100, 48000, 96000]
+	var caseIdx: I64 = 0
+	for caseIdx < 256 {
+		let len: I64 = caseIdx % 137
+		let dstPad: I64 = (NextRand(var rng) % 7u64) as I64
+		let srcPad: I64 = (NextRand(var rng) % 7u64) as I64
+		let dstLen = len + dstPad + 4
+		let srcLen = len + srcPad + 4
+
+		let src = MakeZeroF32List(srcLen)
+		let dstBase = MakeZeroF32List(dstLen)
+		var i: I64 = 0
+		for i < srcLen {
+			src[i] = (RandSigned(var rng) * 2.5) as F32
+			i += 1
+		}
+		i = 0
+		for i < dstLen {
+			dstBase[i] = (RandSigned(var rng) * 1.5) as F32
+			i += 1
+		}
+
+		// 1. ZeroF32Simd vs ZeroF32Scalar
+		let zSimd = CloneF32List(dstBase)
+		let zScalar = CloneF32List(dstBase)
+		ZeroF32Simd(zSimd, len)
+		ZeroF32Scalar(zScalar, len)
+		AssertF32SliceNear(t, zSimd, zScalar, 0.0, "ZeroF32 case ${caseIdx}")
+
+		// 2. MixAccumMonoSimd vs MixAccumMonoScalar
+		let mGain = (RandSigned(var rng) * 2.0) as F32
+		let mSimd = CloneF32List(dstBase)
+		let mScalar = CloneF32List(dstBase)
+		MixAccumMonoSimd(mSimd, dstPad, src, srcPad, len, mGain)
+		MixAccumMonoScalar(mScalar, dstPad, src, srcPad, len, mGain)
+		AssertF32SliceNear(t, mSimd, mScalar, 1e-6, "MixAccumMono case ${caseIdx}")
+
+		// 3. MixAccumStereoSimd vs MixAccumStereoScalar
+		let frames: I64 = len / 2
+		let gL = (RandSigned(var rng) * 2.0) as F32
+		let gR = (RandSigned(var rng) * 2.0) as F32
+		let sSimd = CloneF32List(dstBase)
+		let sScalar = CloneF32List(dstBase)
+		MixAccumStereoSimd(sSimd, dstPad, src, srcPad, frames, gL, gR)
+		MixAccumStereoScalar(sScalar, dstPad, src, srcPad, frames, gL, gR)
+		AssertF32SliceNear(t, sSimd, sScalar, 1e-6, "MixAccumStereo case ${caseIdx}")
+
+		// 4. ScaleClampHardSimd + ScaleClampHardToList vs ScaleClampHardScalar
+		let master = (RandSigned(var rng) * 2.0) as F32
+		let cSimd = CloneF32List(dstBase)
+		let cScalar = CloneF32List(dstBase)
+		ScaleClampHardSimd(cSimd, src, len, master)
+		ScaleClampHardScalar(cScalar, src, len, master)
+		AssertF32SliceNear(t, cSimd, cScalar, 1e-6, "ScaleClampHard case ${caseIdx}")
+
+		let cList = ScaleClampHardToList(src, len, master)
+		t.Equal(cList.Len(), len)
+		i = 0
+		for i < len {
+			AssertNear(t, cList[i] as F64, cScalar[i] as F64, 1e-6, "ScaleClampHardToList case ${caseIdx} idx ${i}")
+			i += 1
+		}
+
+		// 5. ScaleSoftClipToList vs SoftClipSample scalar
+		if caseIdx % 4 == 0 {
+			let soft = ScaleSoftClipToList(src, len, master)
+			t.Equal(soft.Len(), len)
+			i = 0
+			for i < len {
+				let expected = SoftClipSample((src[i] * master) as F64)
+				AssertNear(t, soft[i] as F64, expected, 1e-6, "ScaleSoftClipToList case ${caseIdx} idx ${i}")
+				i += 1
+			}
+		}
+
+		// 6. MixResampleStereoSimd vs MixResampleStereoScalar
+		let srcFrames: I64 = 1 + (NextRand(var rng) % 48u64) as I64
+		let outFrames: I64 = 1 + (NextRand(var rng) % 48u64) as I64
+		let rSrc = MakeZeroF32List(srcFrames * 2)
+		i = 0
+		for i < srcFrames * 2 {
+			rSrc[i] = RandSigned(var rng) as F32
+			i += 1
+		}
+		let rDstSimd = MakeZeroF32List(outFrames * 2)
+		let rDstScalar = MakeZeroF32List(outFrames * 2)
+		i = 0
+		for i < outFrames * 2 {
+			let v = (RandSigned(var rng) * 0.25) as F32
+			rDstSimd[i] = v
+			rDstScalar[i] = v
+			i += 1
+		}
+		let inRate = rates[(NextRand(var rng) % 5u64) as I64]
+		let outRate = rates[(NextRand(var rng) % 5u64) as I64]
+		let step = inRate as F64 / outRate as F64
+		let startPos = math.Abs(RandSigned(var rng)) * srcFrames as F64
+		let looping = NextRand(var rng) % 2u64 == 0u64
+		let posSimd = MixResampleStereoSimd(rDstSimd, rSrc, srcFrames, outFrames, startPos, step, gL, gR, looping)
+		let posScalar = MixResampleStereoScalar(rDstScalar, rSrc, srcFrames, outFrames, startPos, step, gL, gR, looping)
+		AssertNear(t, posSimd, posScalar, 1e-9, "MixResampleStereo pos case ${caseIdx}")
+		AssertF32SliceNear(t, rDstSimd, rDstScalar, 1e-6, "MixResampleStereo case ${caseIdx}")
+
+		caseIdx += 1
+	}
+}
+
+@Test
+fun TestSimdClampAdversarialNaNInf(t: ^testing.Test) {
+	let nanVal = (0.0 / 0.0) as F32
+	let posInf = (1.0 / 0.0) as F32
+	let negInf = (-1.0 / 0.0) as F32
+	let hugePos = 3.0e38f32
+	let hugeNeg = -3.0e38f32
+	let masters: List[F32] = [0.0f32, 1.0f32, 2.0f32, -1.0f32]
+	let lengths: List[I64] = [1, 2, 3, 4, 5, 7, 8, 9, 12, 13, 15, 16, 17, 24, 25]
+
+	let pattern: List[F32] = [nanVal, posInf, negInf, 0.5f32, posInf, negInf, hugePos, hugeNeg, -0.25f32, 1.5f32, -1.5f32, nanVal, 0.0f32, -0.0f32, hugePos, nanVal, 0.75f32, posInf, -2.0f32, 0.1f32, negInf, nanVal, 0.9f32, -0.9f32, posInf]
+
+	var mi: I64 = 0
+	for mi < masters.Len() {
+		let master = masters[mi]
+		var li: I64 = 0
+		for li < lengths.Len() {
+			let n = lengths[li]
+			let dstSimd = MakeZeroF32List(n)
+			let dstScalar = MakeZeroF32List(n)
+			ScaleClampHardSimd(dstSimd, pattern, n, master)
+			ScaleClampHardScalar(dstScalar, pattern, n, master)
+			AssertF32SliceNear(t, dstSimd, dstScalar, 0.0, "AdvClampInto m=${master} n=${n}")
+
+			let outList = ScaleClampHardToList(pattern, n, master)
+			AssertF32SliceNear(t, outList, dstScalar, 0.0, "AdvClampList m=${master} n=${n}")
+			li += 1
+		}
+		mi += 1
+	}
+}
+
+@Test
+fun TestSimdBoundsSafetyNoOps(t: ^testing.Test) {
+	let dst: List[F32] = [1.0f32, 2.0f32, 3.0f32, 4.0f32]
+	let src: List[F32] = [5.0f32, 6.0f32, 7.0f32, 8.0f32]
+	ZeroF32Simd(dst, 0)
+	ZeroF32Simd(dst, -1)
+	ZeroF32Simd(dst, 99)
+	MixAccumMonoSimd(dst, -1, src, 0, 2, 1.0f32)
+	MixAccumMonoSimd(dst, 0, src, -1, 2, 1.0f32)
+	MixAccumMonoSimd(dst, 2, src, 0, 4, 1.0f32)
+	MixAccumStereoSimd(dst, 0, src, 0, 3, 1.0f32, 1.0f32)
+	ScaleClampHardSimd(dst, src, 5, 1.0f32)
+	let p = MixResampleStereoSimd(dst, src, 2, 4, 0.0, 1.0, 1.0f32, 1.0f32, false)
+	AssertNear(t, p, 0.0, 1e-12, "oob resample returns startPos")
+	AssertNear(t, dst[0] as F64, 1.0, 1e-9, "dst[0] untouched")
+	AssertNear(t, dst[3] as F64, 4.0, 1e-9, "dst[3] untouched")
+}

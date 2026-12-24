@@ -6,7 +6,7 @@ import core.math
 
 struct Voice {
 	id: I64
-	samples: List[F64]
+	samples: List[F32]
 	srcChannels: I64
 	srcFrames: I64
 	pos: F64
@@ -36,7 +36,7 @@ pub struct Mixer {
 	listenerY: F64
 	nextId: I64
 	voices: List[Voice]
-	scratch: List[F64]
+	scratch: List[F32]
 }
 
 def Mixer {
@@ -55,7 +55,7 @@ def Mixer {
 			return .Err(ErrInvalidConfig("maxFramesPerMix must be positive, got ${limits.maxFramesPerMix}"))
 		}
 		let voices: List[Voice] = []
-		let scratch: List[F64] = []
+		let scratch: List[F32] = []
 		.Ok(Mixer{
 			format: fmt
 			limits: limits
@@ -162,12 +162,13 @@ def Mixer {
 		let clampedPan = math.Clamp(opts.pan, -1.0, 1.0)
 		let atten = if opts.spatial { DistanceAttenuation(opts.x, opts.y, self.listenerX, self.listenerY) } else { 1.0 }
 
-		// Copy samples so subsequent external mutations of `buf` cannot corrupt playback.
+		// Copy samples as F32 so external mutations of `buf` cannot corrupt playback
+		// and hot SIMD mixing loops avoid repeated F64->F32 conversions.
 		let totalSamples = buf.samples.Len()
-		let copied: List[F64] = List[F64].WithCapacity(totalSamples)
+		let copied: List[F32] = List[F32].WithCapacity(totalSamples)
 		var si: I64 = 0
 		for si < totalSamples {
-			copied.Push(buf.samples[si])
+			copied.Push(buf.samples[si] as F32)
 			si += 1
 		}
 
@@ -245,7 +246,7 @@ def Mixer {
 		let outCh = self.format.channels
 		let totalOut = nFrames * outCh
 
-		// Reuse internal scratch buffer across calls to avoid repeated F64 buffer allocations.
+		// Reuse internal F32 scratch buffer across calls to avoid repeated buffer allocations.
 		self.PrepareScratch(totalOut)
 
 		var vi = self.voices.Len() - 1
@@ -257,17 +258,9 @@ def Mixer {
 			vi -= 1
 		}
 
-		let out: List[F32] = List[F32].WithCapacity(totalOut)
-		let master = self.masterVolume
-		let useSoftClip = self.softClip
-		var i: I64 = 0
-		for i < totalOut {
-			let scaled = self.scratch[i] * master
-			let limited = if useSoftClip { SoftClipSample(scaled) } else { ClampOutput(scaled) }
-			out.Push(limited as F32)
-			i += 1
-		}
-		out
+		let master = self.masterVolume as F32
+		if self.softClip { return ScaleSoftClipToList(self.scratch, totalOut, master) }
+		ScaleClampHardToList(self.scratch, totalOut, master)
 	}
 
 	fun FindVoiceIndex(self, voice: I64) -> I64 {
@@ -294,29 +287,21 @@ def Mixer {
 	fun PrepareScratch(var self, total: I64) {
 		let curLen = self.scratch.Len()
 		if curLen < total {
-			var i: I64 = 0
-			for i < curLen {
-				self.scratch[i] = 0.0
-				i += 1
-			}
+			ZeroF32Simd(self.scratch, curLen)
 			var j = curLen
 			for j < total {
-				self.scratch.Push(0.0)
+				self.scratch.Push(0.0f32)
 				j += 1
 			}
 			return
 		}
-		var i: I64 = 0
-		for i < total {
-			self.scratch[i] = 0.0
-			i += 1
-		}
+		ZeroF32Simd(self.scratch, total)
 	}
 }
 
 /// Mixes up to `nFrames` of a single voice into `dst`. Returns `true` when the voice finishes.
 @NoGC
-fun MixVoice(var v: Voice, dst: List[F64], nFrames: I64, outCh: I64) -> Bool {
+fun MixVoice(var v: Voice, dst: List[F32], nFrames: I64, outCh: I64) -> Bool {
 	let srcFrames = v.srcFrames
 	if srcFrames <= 0 { return true }
 	let srcFramesF = srcFrames as F64
@@ -330,19 +315,25 @@ fun MixVoice(var v: Voice, dst: List[F64], nFrames: I64, outCh: I64) -> Bool {
 	let fadeOutFrames = v.fadeOutFrames
 	let hasFadeIn = fadeInFrames > 0
 	let hasFadeOut = !looping && fadeOutFrames > 0
-	let sameRate = rateStep == 1.0 && !hasFadeIn && !hasFadeOut && v.pos == v.pos as I64 as F64
+	let hasEnv = hasFadeIn || hasFadeOut
+	let sameRate = rateStep == 1.0 && !hasEnv && v.pos == v.pos as I64 as F64
 
 	if sameRate && outCh == 1 && srcCh == 1 {
-		return MixVoiceMonoFast(var v, dst, nFrames, baseGain)
+		return MixVoiceMonoFast(var v, dst, nFrames, baseGain as F32)
 	}
 	if sameRate && outCh == 2 && srcCh == 2 {
-		return MixVoiceStereoFast(var v, dst, nFrames, gainL, gainR)
+		return MixVoiceStereoFast(var v, dst, nFrames, gainL as F32, gainR as F32)
+	}
+	if !hasEnv && outCh == 2 && srcCh == 2 {
+		let nextPos = MixResampleStereoSimd(dst, v.samples, srcFrames, nFrames, v.pos, rateStep, gainL as F32, gainR as F32, looping)
+		v.pos = nextPos
+		v.elapsedFrames = v.elapsedFrames + nFrames
+		return !looping && nextPos >= srcFramesF
 	}
 
 	var pos = v.pos
 	var elapsed = v.elapsedFrames
 	let samples = v.samples
-	let hasEnv = hasFadeIn || hasFadeOut
 	var f: I64 = 0
 	for f < nFrames {
 		if pos >= srcFramesF {
@@ -356,7 +347,7 @@ fun MixVoice(var v: Voice, dst: List[F64], nFrames: I64, outCh: I64) -> Bool {
 		}
 
 		let idx = pos as I64
-		let frac = pos - idx as F64
+		let frac = (pos - idx as F64) as F32
 		let nextIdx = if idx + 1 < srcFrames {
 			idx + 1
 		} else if looping {
@@ -383,7 +374,7 @@ fun MixVoice(var v: Voice, dst: List[F64], nFrames: I64, outCh: I64) -> Bool {
 
 		if outCh == 1 {
 			let s = SampleMono(samples, srcCh, idx, nextIdx, frac)
-			dst[f] = dst[f] + s * baseGain * env
+			dst[f] = dst[f] + s * (baseGain * env) as F32
 		} else {
 			let base0 = idx * srcCh
 			let base1 = nextIdx * srcCh
@@ -398,8 +389,8 @@ fun MixVoice(var v: Voice, dst: List[F64], nFrames: I64, outCh: I64) -> Bool {
 				sL
 			}
 			let outIdx = f * 2
-			dst[outIdx] = dst[outIdx] + sL * gainL * env
-			dst[outIdx + 1] = dst[outIdx + 1] + sR * gainR * env
+			dst[outIdx] = dst[outIdx] + sL * (gainL * env) as F32
+			dst[outIdx + 1] = dst[outIdx + 1] + sR * (gainR * env) as F32
 		}
 
 		pos = pos + rateStep
@@ -414,7 +405,7 @@ fun MixVoice(var v: Voice, dst: List[F64], nFrames: I64, outCh: I64) -> Bool {
 }
 
 @NoGC
-fun MixVoiceMonoFast(var v: Voice, dst: List[F64], nFrames: I64, gain: F64) -> Bool {
+fun MixVoiceMonoFast(var v: Voice, dst: List[F32], nFrames: I64, gain: F32) -> Bool {
 	let srcFrames = v.srcFrames
 	let samples = v.samples
 	let looping = v.looping
@@ -433,11 +424,7 @@ fun MixVoiceMonoFast(var v: Voice, dst: List[F64], nFrames: I64, gain: F64) -> B
 		}
 		let avail = srcFrames - idx
 		let take = if rem < avail { rem } else { avail }
-		var k: I64 = 0
-		for k < take {
-			dst[outIdx + k] = dst[outIdx + k] + samples[idx + k] * gain
-			k += 1
-		}
+		MixAccumMonoSimd(dst, outIdx, samples, idx, take, gain)
 		idx += take
 		outIdx += take
 		rem -= take
@@ -448,7 +435,7 @@ fun MixVoiceMonoFast(var v: Voice, dst: List[F64], nFrames: I64, gain: F64) -> B
 }
 
 @NoGC
-fun MixVoiceStereoFast(var v: Voice, dst: List[F64], nFrames: I64, gainL: F64, gainR: F64) -> Bool {
+fun MixVoiceStereoFast(var v: Voice, dst: List[F32], nFrames: I64, gainL: F32, gainR: F32) -> Bool {
 	let srcFrames = v.srcFrames
 	let samples = v.samples
 	let looping = v.looping
@@ -467,16 +454,7 @@ fun MixVoiceStereoFast(var v: Voice, dst: List[F64], nFrames: I64, gainL: F64, g
 		}
 		let avail = srcFrames - idx
 		let take = if rem < avail { rem } else { avail }
-		var sIdx = idx * 2
-		var dIdx = outFrame * 2
-		var k: I64 = 0
-		for k < take {
-			dst[dIdx] = dst[dIdx] + samples[sIdx] * gainL
-			dst[dIdx + 1] = dst[dIdx + 1] + samples[sIdx + 1] * gainR
-			sIdx += 2
-			dIdx += 2
-			k += 1
-		}
+		MixAccumStereoSimd(dst, outFrame * 2, samples, idx * 2, take, gainL, gainR)
 		idx += take
 		outFrame += take
 		rem -= take
@@ -487,16 +465,16 @@ fun MixVoiceStereoFast(var v: Voice, dst: List[F64], nFrames: I64, gainL: F64, g
 }
 
 @NoGC
-fun SampleMono(samples: List[F64], srcCh: I64, idx: I64, nextIdx: I64, frac: F64) -> F64 {
+fun SampleMono(samples: List[F32], srcCh: I64, idx: I64, nextIdx: I64, frac: F32) -> F32 {
 	if srcCh == 1 {
 		let s0 = samples[idx]
 		return s0 + (samples[nextIdx] - s0) * frac
 	}
-	let invCh = 1.0 / srcCh as F64
+	let invCh = 1.0f32 / srcCh as F32
 	let base0 = idx * srcCh
 	let base1 = nextIdx * srcCh
-	var sum0 = 0.0
-	var sum1 = 0.0
+	var sum0 = 0.0f32
+	var sum1 = 0.0f32
 	var c: I64 = 0
 	for c < srcCh {
 		sum0 += samples[base0 + c]
