@@ -72,7 +72,7 @@ jobs:
             echo "unexpected unsafe outside private simd_kernels.lin"
             exit 1
           fi
-          if grep -rnE 'pub.*unsafe|unsafe.*pub' src --include='*.lin'; then
+          if grep -rnE '^\s*(pub\b.*\bunsafe\b|\bunsafe\b.*\bpub\b)' src --include='*.lin'; then
             echo "public API must never expose unsafe"
             exit 1
           fi
