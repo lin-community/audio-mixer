@@ -79,7 +79,8 @@ pub fun ClampOutput(x: F64) -> F64 {
 }
 
 /// Smooth hyperbolic-tangent soft clipper mapping `(-inf, +inf)` into `[-1.0, 1.0]`.
-/// Non-finite NaN inputs map to `0.0`.
+/// Uses Pade `[9/8]` rational approximation on `[-4.0, 4.0]` (max error `< 4e-8`)
+/// and exact `exp` fallback outside that range. Non-finite NaN inputs map to `0.0`.
 @NoGC
 pub fun SoftClipSample(x: F64) -> F64 {
 	if !(x == x) {
@@ -90,6 +91,12 @@ pub fun SoftClipSample(x: F64) -> F64 {
 	}
 	if x < -20.0 {
 		return -1.0
+	}
+	if x >= -4.0 && x <= 4.0 {
+		let x2 = x * x
+		let num = x * (34459425.0 + x2 * (4729725.0 + x2 * (135135.0 + x2 * (990.0 + x2))))
+		let den = 34459425.0 + x2 * (16216200.0 + x2 * (945945.0 + x2 * (13860.0 + x2 * 45.0)))
+		return num / den
 	}
 	let e2x = math.Exp(2.0 * x)
 	(e2x - 1.0) / (e2x + 1.0)
