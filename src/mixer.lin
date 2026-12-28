@@ -111,7 +111,9 @@ def Mixer {
 
 	/// Updates the 2D listener position and refreshes attenuation for spatial voices.
 	pub fun SetListenerPosition(var self, x: F64, y: F64) {
-		if !IsFinite(x) || !IsFinite(y) { return }
+		if !IsFinite(x) || !IsFinite(y) {
+			return
+		}
 		self.listenerX = x
 		self.listenerY = y
 		var i: I64 = 0
@@ -139,7 +141,9 @@ def Mixer {
 		if !IsFinite(opts.volume) || opts.volume < 0.0 {
 			return .Err(ErrInvalidConfig("volume must be finite and non-negative"))
 		}
-		if !IsFinite(opts.pan) { return .Err(ErrInvalidConfig("pan must be finite")) }
+		if !IsFinite(opts.pan) {
+			return .Err(ErrInvalidConfig("pan must be finite"))
+		}
 		if opts.fadeInFrames < 0 {
 			return .Err(ErrInvalidConfig("fadeInFrames must be non-negative"))
 		}
@@ -157,10 +161,16 @@ def Mixer {
 		self.nextId += 1
 
 		let srcFrames = buf.samples.Len() / buf.channels
-		if srcFrames == 0 { return .Ok(id) }
+		if srcFrames == 0 {
+			return .Ok(id)
+		}
 
 		let clampedPan = math.Clamp(opts.pan, -1.0, 1.0)
-		let atten = if opts.spatial { DistanceAttenuation(opts.x, opts.y, self.listenerX, self.listenerY) } else { 1.0 }
+		let atten = if opts.spatial {
+			DistanceAttenuation(opts.x, opts.y, self.listenerX, self.listenerY)
+		} else {
+			1.0
+		}
 
 		// Copy samples as F32 so external mutations of `buf` cannot corrupt playback
 		// and hot SIMD mixing loops avoid repeated F64->F32 conversions.
@@ -199,25 +209,35 @@ def Mixer {
 	/// Immediately stops and removes `voice`. Returns `true` if the voice was active.
 	pub fun Stop(var self, voice: I64) -> Bool {
 		let idx = self.FindVoiceIndex(voice)
-		if idx < 0 { return false }
+		if idx < 0 {
+			return false
+		}
 		self.RemoveVoiceAt(idx)
 		true
 	}
 
 	/// Sets linear volume gain for an active `voice`. Returns `false` if unknown or invalid.
 	pub fun SetVolume(var self, voice: I64, volume: F64) -> Bool {
-		if !IsFinite(volume) || volume < 0.0 { return false }
+		if !IsFinite(volume) || volume < 0.0 {
+			return false
+		}
 		let idx = self.FindVoiceIndex(voice)
-		if idx < 0 { return false }
+		if idx < 0 {
+			return false
+		}
 		self.voices[idx].volume = volume
 		true
 	}
 
 	/// Sets stereo pan in `[-1.0, 1.0]` for an active `voice`. Returns `false` if unknown or non-finite.
 	pub fun SetPan(var self, voice: I64, pan: F64) -> Bool {
-		if !IsFinite(pan) { return false }
+		if !IsFinite(pan) {
+			return false
+		}
 		let idx = self.FindVoiceIndex(voice)
-		if idx < 0 { return false }
+		if idx < 0 {
+			return false
+		}
 		let p = math.Clamp(pan, -1.0, 1.0)
 		self.voices[idx].pan = p
 		self.voices[idx].gainL = PanGainLeft(p)
@@ -228,9 +248,13 @@ def Mixer {
 	/// Enables 2D spatial attenuation and sets world position `(x, y)` for an active `voice`.
 	/// Returns `false` if the voice is unknown or coordinates are non-finite.
 	pub fun SetPosition(var self, voice: I64, x: F64, y: F64) -> Bool {
-		if !IsFinite(x) || !IsFinite(y) { return false }
+		if !IsFinite(x) || !IsFinite(y) {
+			return false
+		}
 		let idx = self.FindVoiceIndex(voice)
-		if idx < 0 { return false }
+		if idx < 0 {
+			return false
+		}
 		self.voices[idx].spatial = true
 		self.voices[idx].x = x
 		self.voices[idx].y = y
@@ -241,8 +265,14 @@ def Mixer {
 	/// Mixes `frames` output frames (clamped to `[0, limits.maxFramesPerMix]`) into interleaved `List[F32]`.
 	/// Returned length is `clampedFrames * format.channels`.
 	pub fun Mix(var self, frames: I64) -> List[F32] {
-		if frames <= 0 { return [] }
-		let nFrames = if frames > self.limits.maxFramesPerMix { self.limits.maxFramesPerMix } else { frames }
+		if frames <= 0 {
+			return []
+		}
+		let nFrames = if frames > self.limits.maxFramesPerMix {
+			self.limits.maxFramesPerMix
+		} else {
+			frames
+		}
 		let outCh = self.format.channels
 		let totalOut = nFrames * outCh
 
@@ -259,7 +289,9 @@ def Mixer {
 		}
 
 		let master = self.masterVolume as F32
-		if self.softClip { return ScaleSoftClipToList(self.scratch, totalOut, master) }
+		if self.softClip {
+			return ScaleSoftClipToList(self.scratch, totalOut, master)
+		}
 		ScaleClampHardToList(self.scratch, totalOut, master)
 	}
 
@@ -267,7 +299,9 @@ def Mixer {
 		var i: I64 = 0
 		let n = self.voices.Len()
 		for i < n {
-			if self.voices[i].id == voice { return i }
+			if self.voices[i].id == voice {
+				return i
+			}
 			i += 1
 		}
 		-1
@@ -303,7 +337,9 @@ def Mixer {
 @NoGC
 fun MixVoice(var v: Voice, dst: List[F32], nFrames: I64, outCh: I64) -> Bool {
 	let srcFrames = v.srcFrames
-	if srcFrames <= 0 { return true }
+	if srcFrames <= 0 {
+		return true
+	}
 	let srcFramesF = srcFrames as F64
 	let srcCh = v.srcChannels
 	let rateStep = v.rateStep
@@ -325,7 +361,17 @@ fun MixVoice(var v: Voice, dst: List[F32], nFrames: I64, outCh: I64) -> Bool {
 		return MixVoiceStereoFast(var v, dst, nFrames, gainL as F32, gainR as F32)
 	}
 	if !hasEnv && outCh == 2 && srcCh == 2 {
-		let nextPos = MixResampleStereoSimd(dst, v.samples, srcFrames, nFrames, v.pos, rateStep, gainL as F32, gainR as F32, looping)
+		let nextPos = MixResampleStereoSimd(
+			dst,
+			v.samples,
+			srcFrames,
+			nFrames,
+			v.pos,
+			rateStep,
+			gainL as F32,
+			gainR as F32,
+			looping,
+		)
 		v.pos = nextPos
 		v.elapsedFrames = v.elapsedFrames + nFrames
 		return !looping && nextPos >= srcFramesF
@@ -364,7 +410,11 @@ fun MixVoice(var v: Voice, dst: List[F32], nFrames: I64, outCh: I64) -> Bool {
 			if hasFadeOut {
 				let remaining = (srcFramesF - pos) / rateStep
 				if remaining < fadeOutFrames as F64 {
-					let fo = if remaining <= 0.0 { 0.0 } else { remaining / fadeOutFrames as F64 }
+					let fo = if remaining <= 0.0 {
+						0.0
+					} else {
+						remaining / fadeOutFrames as F64
+					}
 					if fo < env {
 						env = fo
 					}
@@ -400,7 +450,9 @@ fun MixVoice(var v: Voice, dst: List[F32], nFrames: I64, outCh: I64) -> Bool {
 
 	v.pos = pos
 	v.elapsedFrames = elapsed
-	if !looping && pos >= srcFramesF { return true }
+	if !looping && pos >= srcFramesF {
+		return true
+	}
 	false
 }
 
@@ -494,6 +546,8 @@ fun WrapPosition(pos: F64, lenF: F64) -> F64 {
 	} else {
 		p = p - lenF
 	}
-	if p >= lenF || p < 0.0 { return 0.0 }
+	if p >= lenF || p < 0.0 {
+		return 0.0
+	}
 	p
 }

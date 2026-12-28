@@ -59,19 +59,26 @@ fun AssertNear(t: ^testing.Test, actual: F64, expected: F64, eps: F64, label: St
 }
 
 fun NextRand(var state: U64) -> U64 {
-	state = state ^ state >> 12 as U64
-	state = state ^ state << 25 as U64
-	state = state ^ state >> 27 as U64
+	state = state ^ (state >> (12 as U64))
+	state = state ^ (state << (25 as U64))
+	state = state ^ (state >> (27 as U64))
 	state * 0x2545F4914F6CDD1D as U64
 }
 
 fun RandSigned(var state: U64) -> F64 {
 	let r = NextRand(var state)
-	let u = (r >> 11 as U64) as F64 / 9007199254740992.0
+	let u = (r >> (11 as U64)) as F64 / 9007199254740992.0
 	2.0 * u - 1.0
 }
 
-fun NaiveResampleMix(buf: audio.AudioBuffer, outRate: I64, outChannels: I64, volume: F64, pan: F64, nFrames: I64) -> List[F32] {
+fun NaiveResampleMix(
+	buf: audio.AudioBuffer,
+	outRate: I64,
+	outChannels: I64,
+	volume: F64,
+	pan: F64,
+	nFrames: I64,
+) -> List[F32] {
 	let srcFrames = buf.FrameCount()
 	let srcCh = buf.channels
 	let step = buf.sampleRate as F64 / outRate as F64
@@ -108,8 +115,16 @@ fun NaiveResampleMix(buf: audio.AudioBuffer, outRate: I64, outChannels: I64, vol
 				let l0 = buf.samples[idx * srcCh]
 				let l1 = buf.samples[nIdx * srcCh]
 				let sL = l0 + (l1 - l0) * frac
-				let r0 = if srcCh >= 2 { buf.samples[idx * srcCh + 1] } else { l0 }
-				let r1 = if srcCh >= 2 { buf.samples[nIdx * srcCh + 1] } else { l1 }
+				let r0 = if srcCh >= 2 {
+					buf.samples[idx * srcCh + 1]
+				} else {
+					l0
+				}
+				let r1 = if srcCh >= 2 {
+					buf.samples[nIdx * srcCh + 1]
+				} else {
+					l1
+				}
 				let sR = r0 + (r1 - r0) * frac
 				out.Push(ClampOutput(sL * gL) as F32)
 				out.Push(ClampOutput(sR * gR) as F32)
@@ -488,8 +503,16 @@ fun TestDifferentialFastVsNaiveReference(t: ^testing.Test) {
 	for caseIdx < 200 {
 		let srcRate = rates[(NextRand(var rng) % 4 as U64) as I64]
 		let dstRate = rates[(NextRand(var rng) % 4 as U64) as I64]
-		let srcCh: I64 = if NextRand(var rng) % 2 as U64 == 0 as U64 { 1 } else { 2 }
-		let dstCh: I64 = if NextRand(var rng) % 2 as U64 == 0 as U64 { 1 } else { 2 }
+		let srcCh: I64 = if NextRand(var rng) % 2 as U64 == 0 as U64 {
+			1
+		} else {
+			2
+		}
+		let dstCh: I64 = if NextRand(var rng) % 2 as U64 == 0 as U64 {
+			1
+		} else {
+			2
+		}
 		let srcFrames: I64 = 8 + (NextRand(var rng) % 32 as U64) as I64
 		let nOut: I64 = 12 + (NextRand(var rng) % 32 as U64) as I64
 
@@ -499,7 +522,11 @@ fun TestDifferentialFastVsNaiveReference(t: ^testing.Test) {
 			samples.Push(RandSigned(var rng) * 0.9)
 			s += 1
 		}
-		let buf = if srcCh == 1 { MakeMonoBuf(srcRate, samples) } else { MakeStereoBuf(srcRate, samples) }
+		let buf = if srcCh == 1 {
+			MakeMonoBuf(srcRate, samples)
+		} else {
+			MakeStereoBuf(srcRate, samples)
+		}
 		let vol = 0.1 + math.Abs(RandSigned(var rng)) * 1.2
 		let pan = RandSigned(var rng)
 
@@ -719,7 +746,11 @@ fun TestSimdClampAdversarialNaNInf(t: ^testing.Test) {
 	let masters: List[F32] = [0.0f32, 1.0f32, 2.0f32, -1.0f32]
 	let lengths: List[I64] = [1, 2, 3, 4, 5, 7, 8, 9, 12, 13, 15, 16, 17, 24, 25]
 
-	let pattern: List[F32] = [nanVal, posInf, negInf, 0.5f32, posInf, negInf, hugePos, hugeNeg, -0.25f32, 1.5f32, -1.5f32, nanVal, 0.0f32, -0.0f32, hugePos, nanVal, 0.75f32, posInf, -2.0f32, 0.1f32, negInf, nanVal, 0.9f32, -0.9f32, posInf]
+	let pattern: List[F32] = [
+		nanVal, posInf, negInf, 0.5f32, posInf, negInf, hugePos, hugeNeg, -0.25f32, 1.5f32, -1.5f32,
+		nanVal, 0.0f32, -0.0f32, hugePos, nanVal, 0.75f32, posInf, -2.0f32, 0.1f32, negInf, nanVal,
+		0.9f32, -0.9f32, posInf,
+	]
 
 	var mi: I64 = 0
 	for mi < masters.Len() {

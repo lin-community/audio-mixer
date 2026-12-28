@@ -66,9 +66,15 @@ pub fun IsFinite(x: F64) -> Bool {
 /// Clamps `x` to `[-1.0, 1.0]`, mapping NaN to `0.0`.
 @NoGC
 pub fun ClampOutput(x: F64) -> F64 {
-	if !(x == x) { return 0.0 }
-	if x > 1.0 { return 1.0 }
-	if x < -1.0 { return -1.0 }
+	if !(x == x) {
+		return 0.0
+	}
+	if x > 1.0 {
+		return 1.0
+	}
+	if x < -1.0 {
+		return -1.0
+	}
 	x
 }
 
@@ -76,9 +82,15 @@ pub fun ClampOutput(x: F64) -> F64 {
 /// Non-finite NaN inputs map to `0.0`.
 @NoGC
 pub fun SoftClipSample(x: F64) -> F64 {
-	if !(x == x) { return 0.0 }
-	if x > 20.0 { return 1.0 }
-	if x < -20.0 { return -1.0 }
+	if !(x == x) {
+		return 0.0
+	}
+	if x > 20.0 {
+		return 1.0
+	}
+	if x < -20.0 {
+		return -1.0
+	}
 	let e2x = math.Exp(2.0 * x)
 	(e2x - 1.0) / (e2x + 1.0)
 }
@@ -89,9 +101,13 @@ pub fun SoftClipSample(x: F64) -> F64 {
 pub fun DistanceAttenuation(x: F64, y: F64, listenerX: F64, listenerY: F64) -> F64 {
 	let dx = x - listenerX
 	let dy = y - listenerY
-	if !IsFinite(dx) || !IsFinite(dy) { return 0.0 }
+	if !IsFinite(dx) || !IsFinite(dy) {
+		return 0.0
+	}
 	let dist = math.Sqrt(dx * dx + dy * dy)
-	if !IsFinite(dist) { return 0.0 }
+	if !IsFinite(dist) {
+		return 0.0
+	}
 	1.0 / (1.0 + dist)
 }
 

@@ -19,7 +19,9 @@ fun ScaleClampHardScalar(dst: List[F32], src: List[F32], count: I64, master: F32
 /// NaN sanitization matches `ClampOutput` identically on SSE2, AVX2, NEON, and WASM128.
 @NoGC
 fun ScaleClampHardSimd(dst: List[F32], src: List[F32], count: I64, master: F32) {
-	if count <= 0 || count > dst.Len() || count > src.Len() { return }
+	if count <= 0 || count > dst.Len() || count > src.Len() {
+		return
+	}
 	if count < 4 || !HasSimd128F32() {
 		ScaleClampHardScalar(dst, src, count, master)
 		return
@@ -100,7 +102,9 @@ fun ScaleClampHardSimd(dst: List[F32], src: List[F32], count: I64, master: F32) 
 /// Uses `F32x8` (AVX2) or `F32x4` (NEON/SSE2) SIMD with exact NaN sanitization and scalar fallback.
 fun ScaleClampHardToList(src: List[F32], count: I64, master: F32) -> List[F32] {
 	let out: List[F32] = List[F32].WithCapacity(count)
-	if count <= 0 || count > src.Len() { return out }
+	if count <= 0 || count > src.Len() {
+		return out
+	}
 	if count < 4 || !HasSimd128F32() {
 		var i: I64 = 0
 		for i < count {
@@ -113,7 +117,7 @@ fun ScaleClampHardToList(src: List[F32], count: I64, master: F32) -> List[F32] {
 	let one4 = simd.F32x4.Splat(1.0f32)
 	let negOne4 = simd.F32x4.Splat(-1.0f32)
 	var i: I64 = 0
-	var tmp: Array[F32, 4] = Array.Zero()
+	let tmp: Array[F32, 4] = Array.Zero()
 	if HasAvx2F32() {
 		let m8 = simd.F32x8.Splat(master)
 		let one8 = simd.F32x8.Splat(1.0f32)
@@ -165,7 +169,7 @@ fun ScaleClampHardToList(src: List[F32], count: I64, master: F32) -> List[F32] {
 			}
 		}
 	} else {
-		var tmp2: Array[F32, 4] = Array.Zero()
+		let tmp2: Array[F32, 4] = Array.Zero()
 		fixed (src) {
 			// SAFETY: `src` is pinned by `fixed` with `count <= src.Len()`, and `tmp`/`tmp2` are stack-allocated `Array[F32, 4]` buffers.
 			unsafe {
@@ -225,7 +229,9 @@ fun ScaleClampHardToList(src: List[F32], count: I64, master: F32) -> List[F32] {
 /// Scales `src[0..count]` by `master` using SIMD `F32x8`/`F32x4`, then applies smooth `tanh` soft clipping.
 fun ScaleSoftClipToList(src: List[F32], count: I64, master: F32) -> List[F32] {
 	let out: List[F32] = List[F32].WithCapacity(count)
-	if count <= 0 || count > src.Len() { return out }
+	if count <= 0 || count > src.Len() {
+		return out
+	}
 	if count < 4 || !HasSimd128F32() {
 		var i: I64 = 0
 		for i < count {
@@ -265,7 +271,7 @@ fun ScaleSoftClipToList(src: List[F32], count: I64, master: F32) -> List[F32] {
 			}
 		}
 	} else {
-		var tmp: Array[F32, 4] = Array.Zero()
+		let tmp: Array[F32, 4] = Array.Zero()
 		fixed (src) {
 			// SAFETY: `src` is pinned by `fixed` with `count <= src.Len()`, and `tmp` is a stack-allocated `Array[F32, 4]` buffer.
 			unsafe {

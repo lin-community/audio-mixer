@@ -39,10 +39,10 @@ fun BenchMixMono256(b: ^testing.Bench) {
 	let clip = audio.Sine(440.0, 48000, 1024, 0.5)
 	_ = MustBenchPlay(m, clip, PlayOptions{ volume: 0.75; looping: true })
 	b.SetBytes(256 * 4)
-	b.Iter(() => {
+	b.Iter { =>
 		let out = m.Mix(256)
 		b.Keep(out[0])
-	})
+	}
 }
 
 @Bench
@@ -51,10 +51,10 @@ fun BenchMixStereo512(b: ^testing.Bench) {
 	let clip = MakeBenchStereo(48000, 1024, 440.0)
 	_ = MustBenchPlay(m, clip, PlayOptions{ volume: 0.75; pan: -0.25; looping: true })
 	b.SetBytes(512 * 2 * 4)
-	b.Iter(() => {
+	b.Iter { =>
 		let out = m.Mix(512)
 		b.Keep(out[0])
-	})
+	}
 }
 
 @Bench
@@ -63,10 +63,10 @@ fun BenchResample44kTo48k(b: ^testing.Bench) {
 	let clip = MakeBenchStereo(44100, 2048, 440.0)
 	_ = MustBenchPlay(m, clip, PlayOptions{ volume: 0.8; pan: 0.1; looping: true })
 	b.SetBytes(512 * 2 * 4)
-	b.Iter(() => {
+	b.Iter { =>
 		let out = m.Mix(512)
 		b.Keep(out[0])
-	})
+	}
 }
 
 @Bench
@@ -87,10 +87,10 @@ fun BenchMix32Voices256(b: ^testing.Bench) {
 		v += 1
 	}
 	b.SetBytes(256 * 2 * 4)
-	b.Iter(() => {
+	b.Iter { =>
 		let out = m.Mix(256)
 		b.Keep(out[0])
-	})
+	}
 }
 
 @Bench
@@ -105,10 +105,10 @@ fun BenchSimdMixAccumStereo512(b: ^testing.Bench) {
 		i += 1
 	}
 	b.SetBytes(n * 2 * 4)
-	b.Iter(() => {
+	b.Iter { =>
 		MixAccumStereoSimd(dst, 0, src, 0, n, 0.75f32, 0.5f32)
 		b.Keep(dst[0])
-	})
+	}
 }
 
 @Bench
@@ -123,10 +123,10 @@ fun BenchSimdScaleClampHard1024(b: ^testing.Bench) {
 		i += 1
 	}
 	b.SetBytes(n * 4)
-	b.Iter(() => {
+	b.Iter { =>
 		ScaleClampHardSimd(dst, src, n, 1.25f32)
 		b.Keep(dst[0])
-	})
+	}
 }
 
 @Bench
@@ -136,8 +136,8 @@ fun BenchMixSoftClip512(b: ^testing.Bench) {
 	let clip = MakeBenchStereo(48000, 1024, 440.0)
 	_ = MustBenchPlay(m, clip, PlayOptions{ volume: 1.5; pan: -0.25; looping: true })
 	b.SetBytes(512 * 2 * 4)
-	b.Iter(() => {
+	b.Iter { =>
 		let out = m.Mix(512)
 		b.Keep(out[0])
-	})
+	}
 }

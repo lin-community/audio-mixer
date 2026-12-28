@@ -6,7 +6,17 @@ import core.simd
 
 /// Exact scalar stereo-to-stereo linear resampling accumulate.
 @NoGC
-fun MixResampleStereoScalar(dst: List[F32], src: List[F32], srcFrames: I64, nFrames: I64, startPos: F64, rateStep: F64, gainL: F32, gainR: F32, looping: Bool) -> F64 {
+fun MixResampleStereoScalar(
+	dst: List[F32],
+	src: List[F32],
+	srcFrames: I64,
+	nFrames: I64,
+	startPos: F64,
+	rateStep: F64,
+	gainL: F32,
+	gainR: F32,
+	looping: Bool,
+) -> F64 {
 	var pos = startPos
 	let srcFramesF = srcFrames as F64
 	var f: I64 = 0
@@ -44,15 +54,29 @@ fun MixResampleStereoScalar(dst: List[F32], src: List[F32], srcFrames: I64, nFra
 
 /// SIMD stereo-to-stereo linear resampling accumulate (2 frames per `F32x4` step).
 @NoGC
-fun MixResampleStereoSimd(dst: List[F32], src: List[F32], srcFrames: I64, nFrames: I64, startPos: F64, rateStep: F64, gainL: F32, gainR: F32, looping: Bool) -> F64 {
-	if nFrames <= 0 || srcFrames <= 0 { return startPos }
-	if nFrames * 2 > dst.Len() || srcFrames * 2 > src.Len() { return startPos }
+fun MixResampleStereoSimd(
+	dst: List[F32],
+	src: List[F32],
+	srcFrames: I64,
+	nFrames: I64,
+	startPos: F64,
+	rateStep: F64,
+	gainL: F32,
+	gainR: F32,
+	looping: Bool,
+) -> F64 {
+	if nFrames <= 0 || srcFrames <= 0 {
+		return startPos
+	}
+	if nFrames * 2 > dst.Len() || srcFrames * 2 > src.Len() {
+		return startPos
+	}
 	if nFrames < 2 || !HasSimd128F32() {
 		return MixResampleStereoScalar(dst, src, srcFrames, nFrames, startPos, rateStep, gainL, gainR, looping)
 	}
 	let srcFramesF = srcFrames as F64
 	let safeEnd = srcFramesF - 1.0
-	var gArr: Array[F32, 4] = [gainL, gainR, gainL, gainR]
+	let gArr: Array[F32, 4] = [gainL, gainR, gainL, gainR]
 	// SAFETY: `gArr` is a stack-allocated 4-element `Array[F32, 4]`, so `gArr.AsPtr()` is valid for a 4-float `F32x4` load.
 	let g4 = unsafe { simd.F32x4.Load(gArr.AsPtr()) }
 	var v0Arr: Array[F32, 4] = Array.Zero()

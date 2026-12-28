@@ -17,7 +17,10 @@ fun MustPlay(var m: audio_mixer.Mixer, buf: audio.AudioBuffer, opts: audio_mixer
 }
 
 pub fun Main() -> I64 {
-	var mixer = match audio_mixer.Mixer.New(audio_mixer.MixerFormat.Stereo(48000), audio_mixer.MixerLimits{ maxVoices: 8; maxFramesPerMix: 4096 }) {
+	var mixer = match audio_mixer.Mixer.New(
+		audio_mixer.MixerFormat.Stereo(48000),
+		audio_mixer.MixerLimits{ maxVoices: 8; maxFramesPerMix: 4096 },
+	) {
 		.Ok(m) => m
 		.Err(e) => {
 			Println("Mixer.New failed: ${e.Message()}")
