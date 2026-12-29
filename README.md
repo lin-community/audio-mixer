@@ -4,7 +4,7 @@ English | [简体中文](README.zh-CN.md)
 
 Pure-Lin mono/stereo software audio mixer consuming `lin-community/audio`'s `AudioBuffer` (`samples: List[F64]`).
 
-Zero FFI, zero `unsafe`, and zero imports of `std.net`, `std.fs`, or `std.time` — portable across Native, `wasm32`, and `js`.
+Zero FFI (`[pure]`), zero imports of `std.net`, `std.fs`, or `std.time`, and zero `unsafe` in any public API (private `core.simd` kernels are isolated in `src/simd_*.lin`) — portable across Native, `wasm32`, and `js`.
 
 ## Features
 
@@ -16,7 +16,7 @@ Zero FFI, zero `unsafe`, and zero imports of `std.net`, `std.fs`, or `std.time` 
 - 2D inverse-distance attenuation `1 / (1 + d)` with movable listener position
 - Master volume scaling with exact pass-through inside `[-1.0, 1.0]` and hard clamp (or optional `tanh` soft clipping via `SetSoftClip(true)`), sanitizing `NaN`/`±Inf`
 - Pre-allocation voice cap (`MixerLimits.maxVoices`) and per-call frame cap (`MixerLimits.maxFramesPerMix`)
-- Reusable internal `F64` accumulation scratch buffer and flat `List[Voice]` storage
+- Reusable internal `F32` accumulation scratch buffer, flat `List[Voice]` storage, and zero-allocation `MixInto(dst, frames)` callback API
 
 ## Installation
 
@@ -24,7 +24,7 @@ Add `audio-mixer` to `lin.toml` using an underscore alias (required for hyphenat
 
 ```toml
 [dependencies]
-audio_mixer = { pkg = "lin-community/audio-mixer", version = ">=0.1.4" }
+audio_mixer = { pkg = "lin-community/audio-mixer", version = ">=0.1.5" }
 "lin-community/audio" = ">=0.1.3"
 ```
 
@@ -68,7 +68,7 @@ fun Demo() -> List[F32] {
 - Errors: `MixerErrorKind` (`InvalidFormat`, `InvalidConfig`, `MaxVoices`, `UnknownVoice`), `MixerError` (`kind`, `message`, `Message()`, `ToString()`)
 - Config & options: `MixerLimits { maxVoices = 128; maxFramesPerMix = 65536 }`, `MixerFormat { sampleRate = 48000; channels = 2 }`, `PlayOptions { volume = 1.0; pan = 0.0; looping = false; fadeInFrames = 0; fadeOutFrames = 0; x = 0.0; y = 0.0; spatial = false }`
 - Helpers: `IsFinite`, `ClampOutput`, `SoftClipSample`, `DistanceAttenuation`
-- `Mixer`: `New`, `Format`, `Limits`, `ActiveVoices`, `MasterVolume`, `SetMasterVolume`, `SoftClipEnabled`, `SetSoftClip`, `SetListenerPosition`, `Play`, `Stop`, `SetVolume`, `SetPan`, `SetPosition`, `Mix`
+- `Mixer`: `New`, `Format`, `Limits`, `ActiveVoices`, `MasterVolume`, `SetMasterVolume`, `SoftClipEnabled`, `SetSoftClip`, `SetListenerPosition`, `Play`, `Stop`, `SetVolume`, `SetPan`, `SetPosition`, `Mix`, `MixInto`
 
 ### Pan & Limiting Behavior
 
@@ -78,16 +78,21 @@ fun Demo() -> List[F32] {
 
 ## Performance Baselines
 
-Measured with `lin bench . --samples 5 --time 200ms` on `lin 0.20.2` (`aarch64-macos`):
+Apple M6 (`arm64`, `Lin 0.22.0-rc.1 --opt speed`, 100% pure Lin SIMD `F32x4` / `F32x8`):
 
-| Benchmark | Median | Mean | Throughput | B/op | allocs/op |
+| Workload | v0.1.4 | v0.1.5 (`Mix`) | v0.1.5 (`MixInto`, 0-alloc) | Speedup | Reference (`clang -O3` C, reused dst) |
 | :--- | :---: | :---: | :---: | :---: | :---: |
-| `BenchMixMono256` | `20.5 us` | `23.5 us` | `47.6 MB/s` | `1.0 KB` | `2` |
-| `BenchMixStereo512` | `96.9 us` | `91.1 us` | `40.3 MB/s` | `4.0 KB` | `2` |
-| `BenchResample44kTo48k` | `122.9 us` | `113.2 us` | `31.8 MB/s` | `4.1 KB` | `2` |
-| `BenchMix32Voices256` | `728.0 us` | `742.0 us` | `2.7 MB/s` | `2.2 KB` | `2` |
+| `MixMonoToStereo` 512 | `5.31 us` | **`0.95 us`** | `1.28 us` | **5.59×** | `0.28 us` |
+| `MixSoftClip` 4096 (Padé `[9/8]` `tanh`) | `21.12 us` | **`5.32 us`** | **`4.51 us`** | **4.68×** | `12.29 us` |
+| `MixSoftClip` 512 | `2.88 us` | **`0.99 us`** | — | **2.91×** | — |
+| `ResampleMonoToStereo` 44.1k→48k 512 | `6.11 us` | **`2.81 us`** | — | **2.18×** | — |
+| `ResampleStereo` 44.1k→48k 512 | `5.41 us` | **`2.79 us`** | **`2.56 us`** | **2.11×** | `1.03 us` |
+| `Mix32Voices` 256 (16×48k + 16×44.1k) | `40.54 us` | **`19.64 us`** | — | **2.06×** | — |
+| `MixHardClamp` 4096 | `4.66 us` | **`3.15 us`** | **`2.31 us`** | **2.02×** | `1.52 us` |
+| `MixStereo` 512 | `0.91 us` | **`0.78 us`** | — | **1.16×** | — |
+| `MixMono` 256 | `0.57 us` | **`0.52 us`** | — | **1.09×** | — |
 
-`Mix` pre-allocates the returned `List[F32]` once with `List[F32].WithCapacity(totalOut)` (`2 allocs/op`: list header + backing buffer). The internal `F64` accumulation scratch buffer is reused across calls.
+`MixInto` writes directly into a caller-owned `List[F32]` with zero heap allocations after initial capacity growth; `Mix` pre-allocates the returned `List[F32]` once with `List[F32].WithCapacity(totalOut)`. The internal `F32` accumulation scratch buffer is reused across calls.
 
 ## Known Limitations
 
@@ -95,7 +100,7 @@ Measured with `lin bench . --samples 5 --time 200ms` on `lin 0.20.2` (`aarch64-m
 - Linear interpolation resampling only (no windowed-sinc or cubic interpolation in the mixer).
 - No convolution reverb, EQ, or per-voice DSP effect chain.
 - Software mixing only; audio device output belongs in backend bindings such as `miniaudio` or `openal`.
-- `Mix` allocates and returns a new `List[F32]` on each call (sized once via `List[F32].WithCapacity`).
+- `Mix` allocates and returns a new `List[F32]` on each call (use `MixInto(dst, frames)` for zero-allocation audio callbacks).
 
 ## Development
 

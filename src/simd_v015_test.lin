@@ -1,0 +1,216 @@
+//! Differential, NaN/Inf, clipping, resampling, and zero-alloc `MixInto` tests for v0.1.5 SIMD kernels.
+
+import audio
+import core.math
+import std.testing
+
+fun AbsDiffF32(a: F32, b: F32) -> F32 {
+	let d = a - b
+	if d < 0.0f32 { -d } else { d }
+}
+
+@Test
+fun TestScaleSoftClipSimdMatchesScalarAndHandlesNonFinite(t: ^testing.Test) {
+	let lengths: List[I64] = [1, 3, 4, 5, 7, 8, 9, 15, 16, 17, 33]
+	var li: I64 = 0
+	for li < lengths.Len() {
+		let n = lengths[li]
+		let src: List[F32] = List[F32].WithCapacity(n)
+		var i: I64 = 0
+		for i < n {
+			// Sweep across [-3.8, +3.8] inside fast SIMD Pade range
+			let v = (i as F32 / n as F32 - 0.5f32) * 7.6f32
+			src.Push(v)
+			i += 1
+		}
+		let out = ScaleSoftClipToList(src, n, 1.0f32)
+		t.Equal(out.Len(), n)
+		i = 0
+		for i < n {
+			let expected = SoftClipSample(src[i] as F64) as F32
+			t.Assert(AbsDiffF32(out[i], expected) < 0.00001f32, "SoftClip SIMD mismatch at index ${i}")
+			i += 1
+		}
+		li += 1
+	}
+
+	// Edge values: NaN, +Inf, -Inf, loud peaks > 4.0, exact boundary +/-4.0, mixed in an 18-sample buffer.
+	let nan32 = 0.0f32 / 0.0f32
+	let posInf32 = 1.0f32 / 0.0f32
+	let negInf32 = -1.0f32 / 0.0f32
+	let edge: List[F32] = [
+		0.0f32, 0.5f32, -0.5f32, 4.0f32, -4.0f32, 4.01f32, -4.01f32, 25.0f32, -25.0f32, nan32,
+		posInf32, negInf32, 1.25f32, -1.25f32, 0.0f32, 3.99f32, nan32, 10.0f32,
+	]
+	let edgeOut = ScaleSoftClipToList(edge, edge.Len(), 1.0f32)
+	t.Equal(edgeOut.Len(), edge.Len())
+	var j: I64 = 0
+	for j < edge.Len() {
+		let expected = SoftClipSample(edge[j] as F64) as F32
+		t.Assert(edgeOut[j] == edgeOut[j], "SoftClip output must never be NaN")
+		t.Assert(AbsDiffF32(edgeOut[j], expected) < 0.00001f32, "SoftClip edge mismatch at ${j}")
+		j += 1
+	}
+}
+
+@Test
+fun TestScaleClampHardSimdNonFiniteAndInfCancellation(t: ^testing.Test) {
+	let nan32 = 0.0f32 / 0.0f32
+	let posInf32 = 1.0f32 / 0.0f32
+	let negInf32 = -1.0f32 / 0.0f32
+	// Include +Inf and -Inf inside the same 16-lane SIMD block (tests sum == NaN fallback).
+	let src: List[F32] = [
+		0.25f32, -0.25f32, 2.5f32, -2.5f32, posInf32, negInf32, 0.0f32, 1.0f32, -1.0f32, nan32,
+		0.5f32, -0.5f32, 3.0f32, -3.0f32, 0.1f32, -0.1f32, nan32, posInf32, -0.75f32,
+	]
+	let out = ScaleClampHardToList(src, src.Len(), 1.0f32)
+	t.Equal(out.Len(), src.Len())
+	var i: I64 = 0
+	for i < src.Len() {
+		let expected = ClampOutputF32(src[i])
+		t.Assert(out[i] == expected, "HardClamp mismatch at ${i}")
+		i += 1
+	}
+}
+
+@Test
+fun TestMixIntoParityAndMonoToStereoResampling(t: ^testing.Test) {
+	let mono48 = audio.Sine(440.0, 48000, 128, 0.6)
+	let mono44 = audio.Sine(330.0, 44100, 97, 0.5)
+	let stereo44Samples: List[F64] = List[F64].WithCapacity(97 * 2)
+	var k: I64 = 0
+	for k < 97 {
+		stereo44Samples.Push(mono44.samples[k])
+		stereo44Samples.Push(-mono44.samples[k] * 0.7)
+		k += 1
+	}
+	let stereo44 = match audio.NewBuffer(44100, 2, stereo44Samples) {
+		.Ok(b) => b
+		.Err(e) => {
+			t.Fail("NewBuffer failed: ${e}")
+			return
+		}
+	}
+
+	var mAlloc = match Mixer.New(MixerFormat.Stereo(48000), MixerLimits.Default()) {
+		.Ok(m) => m
+		.Err(e) => {
+			t.Fail(e.Message())
+			return
+		}
+	}
+	var mInto = match Mixer.New(MixerFormat.Stereo(48000), MixerLimits.Default()) {
+		.Ok(m) => m
+		.Err(e) => {
+			t.Fail(e.Message())
+			return
+		}
+	}
+	mAlloc.SetSoftClip(true)
+	mInto.SetSoftClip(true)
+
+	let opt1 = PlayOptions{ volume: 0.7; pan: -0.35; looping: true }
+	let opt2 = PlayOptions{ volume: 0.6; pan: 0.45; looping: true }
+	let opt3 = PlayOptions{ volume: 0.5; pan: -0.15; looping: true }
+	_ = match mAlloc.Play(mono48, opt1) {
+		.Ok(id) => id
+		.Err(e) => {
+			t.Fail(e.Message())
+			return
+		}
+	}
+	_ = match mAlloc.Play(mono44, opt2) {
+		.Ok(id) => id
+		.Err(e) => {
+			t.Fail(e.Message())
+			return
+		}
+	}
+	_ = match mAlloc.Play(stereo44, opt3) {
+		.Ok(id) => id
+		.Err(e) => {
+			t.Fail(e.Message())
+			return
+		}
+	}
+	_ = match mInto.Play(mono48, opt1) {
+		.Ok(id) => id
+		.Err(e) => {
+			t.Fail(e.Message())
+			return
+		}
+	}
+	_ = match mInto.Play(mono44, opt2) {
+		.Ok(id) => id
+		.Err(e) => {
+			t.Fail(e.Message())
+			return
+		}
+	}
+	_ = match mInto.Play(stereo44, opt3) {
+		.Ok(id) => id
+		.Err(e) => {
+			t.Fail(e.Message())
+			return
+		}
+	}
+
+	let dst: List[F32] = List[F32].WithCapacity(1024)
+	// Mix 5 consecutive odd-sized chunks across loop seams and verify exact parity.
+	let chunks: List[I64] = [1, 7, 37, 151, 256]
+	var ci: I64 = 0
+	for ci < chunks.Len() {
+		let frames = chunks[ci]
+		let a = mAlloc.Mix(frames)
+		let gotFrames = mInto.MixInto(dst, frames)
+		t.Equal(gotFrames, frames)
+		t.Equal(dst.Len(), a.Len())
+		var s: I64 = 0
+		for s < a.Len() {
+			t.Assert(dst[s] == a[s], "MixInto vs Mix mismatch at chunk ${ci} sample ${s}")
+			s += 1
+		}
+		ci += 1
+	}
+
+	// Non-positive frames clears dst and returns 0.
+	t.Equal(mInto.MixInto(dst, 0), 0)
+	t.Equal(dst.Len(), 0)
+	t.Equal(mInto.MixInto(dst, -10), 0)
+	t.Equal(dst.Len(), 0)
+
+	// Mono->Mono resampling parity against scalar reference across loop wrap.
+	var mMono = match Mixer.New(MixerFormat.Mono(48000), MixerLimits.Default()) {
+		.Ok(m) => m
+		.Err(e) => {
+			t.Fail(e.Message())
+			return
+		}
+	}
+	_ = match mMono.Play(mono44, PlayOptions{ volume: 0.8; looping: true }) {
+		.Ok(id) => id
+		.Err(e) => {
+			t.Fail(e.Message())
+			return
+		}
+	}
+	let monoOut = mMono.Mix(200)
+	t.Equal(monoOut.Len(), 200)
+	let step = 44100.0 / 48000.0
+	var pos = 0.0
+	var f: I64 = 0
+	for f < 200 {
+		if pos >= 97.0 {
+			pos = WrapPosition(pos, 97.0)
+		}
+		let i0 = pos as I64
+		let i1 = if i0 + 1 < 97 { i0 + 1 } else { 0 }
+		let frac = (pos - i0 as F64) as F32
+		let s0 = mono44.samples[i0] as F32
+		let s1 = mono44.samples[i1] as F32
+		let refVal = (s0 + (s1 - s0) * frac) * 0.8f32
+		t.Assert(math.Abs((monoOut[f] - refVal) as F64) < 0.0001, "Mono resample mismatch at frame ${f}")
+		pos = pos + step
+		f += 1
+	}
+}

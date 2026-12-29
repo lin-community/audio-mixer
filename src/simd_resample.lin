@@ -1,7 +1,9 @@
-//! Internal SIMD stereo-to-stereo linear resampling kernels.
-//! Dispatches `core.simd.F32x4` (2 stereo frames per step) with exact scalar fallback.
+//! Internal SIMD linear resampling kernels (stereo->stereo, mono->stereo, mono->mono).
+//! Hoists interior range checks outside the inner loop for branch-free 4-frame `F32x4.Fma`
+//! execution with 64-bit `U64` stereo pair copies and exact boundary/wrap handling.
 //! No `unsafe` leaks into any public API.
 
+import core.mem
 import core.simd
 
 /// Exact scalar stereo-to-stereo linear resampling accumulate.
@@ -52,7 +54,22 @@ fun MixResampleStereoScalar(
 	pos
 }
 
-/// SIMD stereo-to-stereo linear resampling accumulate (2 frames per `F32x4` step).
+/// Computes how many consecutive steps starting at `pos` stay strictly inside `[0, safeEnd)`.
+@Inline
+@NoGC
+fun SafeInteriorSteps(pos: F64, rateStep: F64, safeEnd: F64, rem: I64) -> I64 {
+	if rem <= 0 || pos < 0.0 || pos >= safeEnd || rateStep <= 0.0 {
+		return 0
+	}
+	let raw = ((safeEnd - pos) / rateStep) as I64 + 1
+	var take = if raw < rem { raw } else { rem }
+	for take > 0 && pos + (take - 1) as F64 * rateStep >= safeEnd {
+		take -= 1
+	}
+	take
+}
+
+/// SIMD stereo-to-stereo linear resampling accumulate (4 stereo frames = 2 x `F32x4` per interior step).
 @NoGC
 fun MixResampleStereoSimd(
 	dst: List[F32],
@@ -77,155 +94,371 @@ fun MixResampleStereoSimd(
 	let srcFramesF = srcFrames as F64
 	let safeEnd = srcFramesF - 1.0
 	let gArr: Array[F32, 4] = [gainL, gainR, gainL, gainR]
-	// SAFETY: `gArr` is a stack-allocated 4-element `Array[F32, 4]`, so `gArr.AsPtr()` is valid for a 4-float `F32x4` load.
+	// SAFETY: `gArr` is a stack-allocated 4-element `Array[F32, 4]`.
 	let g4 = unsafe { simd.F32x4.Load(gArr.AsPtr()) }
-	var v0Arr: Array[F32, 4] = Array.Zero()
-	var v1Arr: Array[F32, 4] = Array.Zero()
-	var frArr: Array[F32, 4] = Array.Zero()
+	let v0U64: Array[U64, 4] = Array.Zero()
+	let v1U64: Array[U64, 4] = Array.Zero()
+	let frU64: Array[U64, 4] = Array.Zero()
 	var pos = startPos
 	var f: I64 = 0
 	fixed (dst, src) {
-		// SAFETY: `dst` and `src` are pinned by `fixed`; upfront guards enforce `nFrames * 2 <= dst.Len()` and `srcFrames * 2 <= src.Len()`, all indices are bounds-checked against `srcFrames`/`safeEnd`, and `v0Arr`/`v1Arr`/`frArr` are stack-allocated `Array[F32, 4]`.
+		// SAFETY: `dst` and `src` are pinned by `fixed`; upfront guards enforce `nFrames*2 <= dst.Len()` and `srcFrames*2 <= src.Len()`,
+		// and `SafeInteriorSteps` guarantees `idx + 1 < srcFrames` for every interior frame.
 		unsafe {
 			let dp = dst.AsPtr()
 			let sp = src.AsPtr()
-			let p0Ptr = v0Arr.AsPtr()
-			let p1Ptr = v1Arr.AsPtr()
-			let pFrPtr = frArr.AsPtr()
-			for f + 2 <= nFrames {
-				var p0 = pos
-				var p1 = p0 + rateStep
-				if p0 >= 0.0 && p1 < safeEnd && p1 >= 0.0 {
-					let i0 = p0 as I64
-					let i1 = p1 as I64
-					let fr0 = (p0 - i0 as F64) as F32
-					let fr1 = (p1 - i1 as F64) as F32
-					let b0 = i0 * 2
-					let b1 = i1 * 2
-					v0Arr[0] = *(sp + b0)
-					v0Arr[1] = *(sp + b0 + 1)
-					v0Arr[2] = *(sp + b1)
-					v0Arr[3] = *(sp + b1 + 1)
-					v1Arr[0] = *(sp + b0 + 2)
-					v1Arr[1] = *(sp + b0 + 3)
-					v1Arr[2] = *(sp + b1 + 2)
-					v1Arr[3] = *(sp + b1 + 3)
-					frArr[0] = fr0
-					frArr[1] = fr0
-					frArr[2] = fr1
-					frArr[3] = fr1
-					let v0 = simd.F32x4.Load(p0Ptr)
-					let v1 = simd.F32x4.Load(p1Ptr)
-					let fracV = simd.F32x4.Load(pFrPtr)
-					let interp = v1.Sub(v0).Fma(fracV, v0)
-					let outIdx = f * 2
-					let cur = simd.F32x4.Load(dp + outIdx)
-					interp.Fma(g4, cur).Store(dp + outIdx)
-					pos = p1 + rateStep
-					f += 2
-					continue
-				}
-				if p0 >= srcFramesF {
-					if looping {
-						p0 = WrapPosition(p0, srcFramesF)
-					} else {
-						return p0
+			let p0U = v0U64.AsPtr()
+			let p1U = v1U64.AsPtr()
+			let pFrU = frU64.AsPtr()
+			let p0F = p0U as *F32
+			let p1F = p1U as *F32
+			let pFrF = pFrU as *F32
+			for f < nFrames {
+				let take = SafeInteriorSteps(pos, rateStep, safeEnd, nFrames - f)
+				if take >= 2 {
+					let endF = f + take
+					for f + 4 <= endF {
+						let p0 = pos
+						let p1 = p0 + rateStep
+						let p2 = p1 + rateStep
+						let p3 = p2 + rateStep
+						let i0 = p0 as I64
+						let i1 = p1 as I64
+						let i2 = p2 as I64
+						let i3 = p3 as I64
+						let f0 = mem.BitCast[U32, F32]((p0 - i0 as F64) as F32) as U64
+						let f1 = mem.BitCast[U32, F32]((p1 - i1 as F64) as F32) as U64
+						let f2 = mem.BitCast[U32, F32]((p2 - i2 as F64) as F32) as U64
+						let f3 = mem.BitCast[U32, F32]((p3 - i3 as F64) as F32) as U64
+						*p0U = *((sp + i0 * 2) as *U64)
+						*(p0U + 1) = *((sp + i1 * 2) as *U64)
+						*(p0U + 2) = *((sp + i2 * 2) as *U64)
+						*(p0U + 3) = *((sp + i3 * 2) as *U64)
+						*p1U = *((sp + i0 * 2 + 2) as *U64)
+						*(p1U + 1) = *((sp + i1 * 2 + 2) as *U64)
+						*(p1U + 2) = *((sp + i2 * 2 + 2) as *U64)
+						*(p1U + 3) = *((sp + i3 * 2 + 2) as *U64)
+						*pFrU = f0 | (f0 << 32u64)
+						*(pFrU + 1) = f1 | (f1 << 32u64)
+						*(pFrU + 2) = f2 | (f2 << 32u64)
+						*(pFrU + 3) = f3 | (f3 << 32u64)
+						let v0a = simd.F32x4.Load(p0F)
+						let v1a = simd.F32x4.Load(p1F)
+						let v0b = simd.F32x4.Load(p0F + 4)
+						let v1b = simd.F32x4.Load(p1F + 4)
+						let outIdx = f * 2
+						let ia = v1a.Sub(v0a).Fma(simd.F32x4.Load(pFrF), v0a)
+						let ib = v1b.Sub(v0b).Fma(simd.F32x4.Load(pFrF + 4), v0b)
+						ia.Fma(g4, simd.F32x4.Load(dp + outIdx)).Store(dp + outIdx)
+						ib.Fma(g4, simd.F32x4.Load(dp + outIdx + 4)).Store(dp + outIdx + 4)
+						pos = p3 + rateStep
+						f += 4
 					}
-				}
-				p1 = p0 + rateStep
-				if p1 >= srcFramesF {
-					if looping {
-						p1 = WrapPosition(p1, srcFramesF)
-					} else {
-						let idx = p0 as I64
-						let frac = (p0 - idx as F64) as F32
-						let nextIdx = if idx + 1 < srcFrames { idx + 1 } else { idx }
-						let b0 = idx * 2
-						let b1 = nextIdx * 2
+					for f + 2 <= endF {
+						let p0 = pos
+						let p1 = p0 + rateStep
+						let i0 = p0 as I64
+						let i1 = p1 as I64
+						let f0 = mem.BitCast[U32, F32]((p0 - i0 as F64) as F32) as U64
+						let f1 = mem.BitCast[U32, F32]((p1 - i1 as F64) as F32) as U64
+						*p0U = *((sp + i0 * 2) as *U64)
+						*(p0U + 1) = *((sp + i1 * 2) as *U64)
+						*p1U = *((sp + i0 * 2 + 2) as *U64)
+						*(p1U + 1) = *((sp + i1 * 2 + 2) as *U64)
+						*pFrU = f0 | (f0 << 32u64)
+						*(pFrU + 1) = f1 | (f1 << 32u64)
+						let v0a = simd.F32x4.Load(p0F)
+						let v1a = simd.F32x4.Load(p1F)
+						let outIdx = f * 2
+						let ia = v1a.Sub(v0a).Fma(simd.F32x4.Load(pFrF), v0a)
+						ia.Fma(g4, simd.F32x4.Load(dp + outIdx)).Store(dp + outIdx)
+						pos = p1 + rateStep
+						f += 2
+					}
+					if f < endF {
+						let i0 = pos as I64
+						let frac = (pos - i0 as F64) as F32
+						let b0 = i0 * 2
 						let l0 = *(sp + b0)
 						let r0 = *(sp + b0 + 1)
-						let sL = l0 + (*(sp + b1) - l0) * frac
-						let sR = r0 + (*(sp + b1 + 1) - r0) * frac
 						let outIdx = f * 2
-						*(dp + outIdx) = *(dp + outIdx) + sL * gainL
-						*(dp + outIdx + 1) = *(dp + outIdx + 1) + sR * gainR
-						return p1
+						*(dp + outIdx) = *(dp + outIdx) + (l0 + (*(sp + b0 + 2) - l0) * frac) * gainL
+						*(dp + outIdx + 1) = *(dp + outIdx + 1) + (r0 + (*(sp + b0 + 3) - r0) * frac) * gainR
+						pos = pos + rateStep
+						f += 1
+					}
+					continue
+				}
+				// Boundary / loop-wrap single frame.
+				if pos >= srcFramesF {
+					if looping {
+						pos = WrapPosition(pos, srcFramesF)
+					} else {
+						return pos
 					}
 				}
-				let i0 = p0 as I64
-				let i1 = p1 as I64
-				let fr0 = (p0 - i0 as F64) as F32
-				let fr1 = (p1 - i1 as F64) as F32
-				let n0 = if i0 + 1 < srcFrames {
-					i0 + 1
+				let idx = pos as I64
+				let frac = (pos - idx as F64) as F32
+				let nextIdx = if idx + 1 < srcFrames {
+					idx + 1
 				} else if looping {
 					0
 				} else {
-					i0
+					idx
 				}
-				let n1 = if i1 + 1 < srcFrames {
-					i1 + 1
-				} else if looping {
-					0
-				} else {
-					i1
-				}
-				let b0 = i0 * 2
-				let nb0 = n0 * 2
-				let b1 = i1 * 2
-				let nb1 = n1 * 2
-				v0Arr[0] = *(sp + b0)
-				v0Arr[1] = *(sp + b0 + 1)
-				v0Arr[2] = *(sp + b1)
-				v0Arr[3] = *(sp + b1 + 1)
-				v1Arr[0] = *(sp + nb0)
-				v1Arr[1] = *(sp + nb0 + 1)
-				v1Arr[2] = *(sp + nb1)
-				v1Arr[3] = *(sp + nb1 + 1)
-				frArr[0] = fr0
-				frArr[1] = fr0
-				frArr[2] = fr1
-				frArr[3] = fr1
-				let v0 = simd.F32x4.Load(p0Ptr)
-				let v1 = simd.F32x4.Load(p1Ptr)
-				let fracV = simd.F32x4.Load(pFrPtr)
-				let interp = v1.Sub(v0).Fma(fracV, v0)
+				let b0 = idx * 2
+				let b1 = nextIdx * 2
+				let l0 = *(sp + b0)
+				let r0 = *(sp + b0 + 1)
 				let outIdx = f * 2
-				let cur = simd.F32x4.Load(dp + outIdx)
-				interp.Fma(g4, cur).Store(dp + outIdx)
-				pos = p1 + rateStep
-				f += 2
+				*(dp + outIdx) = *(dp + outIdx) + (l0 + (*(sp + b1) - l0) * frac) * gainL
+				*(dp + outIdx + 1) = *(dp + outIdx + 1) + (r0 + (*(sp + b1 + 1) - r0) * frac) * gainR
+				pos = pos + rateStep
+				f += 1
 			}
 		}
 	}
-	for f < nFrames {
-		if pos >= srcFramesF {
-			if looping {
-				pos = WrapPosition(pos, srcFramesF)
-			} else {
-				return pos
+	pos
+}
+
+/// SIMD mono-to-stereo linear resampling accumulate (4 frames -> 8 stereo floats per interior step).
+@NoGC
+fun MixResampleMonoToStereoSimd(
+	dst: List[F32],
+	src: List[F32],
+	srcFrames: I64,
+	nFrames: I64,
+	startPos: F64,
+	rateStep: F64,
+	gainL: F32,
+	gainR: F32,
+	looping: Bool,
+) -> F64 {
+	if nFrames <= 0 || srcFrames <= 0 {
+		return startPos
+	}
+	if nFrames * 2 > dst.Len() || srcFrames > src.Len() {
+		return startPos
+	}
+	let srcFramesF = srcFrames as F64
+	let safeEnd = srcFramesF - 1.0
+	let useSimd = nFrames >= 4 && HasSimd128F32()
+	let gArr: Array[F32, 4] = [gainL, gainR, gainL, gainR]
+	// SAFETY: `gArr` is a stack-allocated 4-element `Array[F32, 4]`.
+	let g4 = unsafe { simd.F32x4.Load(gArr.AsPtr()) }
+	let v0Arr: Array[F32, 4] = Array.Zero()
+	let v1Arr: Array[F32, 4] = Array.Zero()
+	let frArr: Array[F32, 4] = Array.Zero()
+	let interArr: Array[F32, 4] = Array.Zero()
+	let dupU64: Array[U64, 4] = Array.Zero()
+	var pos = startPos
+	var f: I64 = 0
+	fixed (dst, src) {
+		// SAFETY: `dst` and `src` are pinned by `fixed`; upfront guards enforce `nFrames*2 <= dst.Len()` and `srcFrames <= src.Len()`.
+		unsafe {
+			let dp = dst.AsPtr()
+			let sp = src.AsPtr()
+			let p0F = v0Arr.AsPtr()
+			let p1F = v1Arr.AsPtr()
+			let pFrF = frArr.AsPtr()
+			let pIntF = interArr.AsPtr()
+			let pIntU = pIntF as *U32
+			let pDupU = dupU64.AsPtr()
+			let pDupF = pDupU as *F32
+			for f < nFrames {
+				let take = if useSimd {
+					SafeInteriorSteps(pos, rateStep, safeEnd, nFrames - f)
+				} else {
+					0
+				}
+				if take >= 4 {
+					let endF = f + take
+					for f + 4 <= endF {
+						let p0 = pos
+						let p1 = p0 + rateStep
+						let p2 = p1 + rateStep
+						let p3 = p2 + rateStep
+						let i0 = p0 as I64
+						let i1 = p1 as I64
+						let i2 = p2 as I64
+						let i3 = p3 as I64
+						*p0F = *(sp + i0)
+						*(p0F + 1) = *(sp + i1)
+						*(p0F + 2) = *(sp + i2)
+						*(p0F + 3) = *(sp + i3)
+						*p1F = *(sp + i0 + 1)
+						*(p1F + 1) = *(sp + i1 + 1)
+						*(p1F + 2) = *(sp + i2 + 1)
+						*(p1F + 3) = *(sp + i3 + 1)
+						*pFrF = (p0 - i0 as F64) as F32
+						*(pFrF + 1) = (p1 - i1 as F64) as F32
+						*(pFrF + 2) = (p2 - i2 as F64) as F32
+						*(pFrF + 3) = (p3 - i3 as F64) as F32
+						let v0 = simd.F32x4.Load(p0F)
+						let v1 = simd.F32x4.Load(p1F)
+						v1.Sub(v0).Fma(simd.F32x4.Load(pFrF), v0).Store(pIntF)
+						let u0 = *pIntU as U64
+						let u1 = *(pIntU + 1) as U64
+						let u2 = *(pIntU + 2) as U64
+						let u3 = *(pIntU + 3) as U64
+						*pDupU = u0 | (u0 << 32u64)
+						*(pDupU + 1) = u1 | (u1 << 32u64)
+						*(pDupU + 2) = u2 | (u2 << 32u64)
+						*(pDupU + 3) = u3 | (u3 << 32u64)
+						let o = f * 2
+						simd.F32x4.Load(pDupF).Fma(g4, simd.F32x4.Load(dp + o)).Store(dp + o)
+						simd.F32x4
+							.Load(pDupF + 4)
+							.Fma(g4, simd.F32x4.Load(dp + o + 4))
+							.Store(dp + o + 4)
+						pos = p3 + rateStep
+						f += 4
+					}
+					for f < endF {
+						let i0 = pos as I64
+						let frac = (pos - i0 as F64) as F32
+						let s0 = *(sp + i0)
+						let s = s0 + (*(sp + i0 + 1) - s0) * frac
+						let o = f * 2
+						*(dp + o) = *(dp + o) + s * gainL
+						*(dp + o + 1) = *(dp + o + 1) + s * gainR
+						pos = pos + rateStep
+						f += 1
+					}
+					continue
+				}
+				if pos >= srcFramesF {
+					if looping {
+						pos = WrapPosition(pos, srcFramesF)
+					} else {
+						return pos
+					}
+				}
+				let idx = pos as I64
+				let frac = (pos - idx as F64) as F32
+				let nextIdx = if idx + 1 < srcFrames {
+					idx + 1
+				} else if looping {
+					0
+				} else {
+					idx
+				}
+				let s0 = *(sp + idx)
+				let s = s0 + (*(sp + nextIdx) - s0) * frac
+				let o = f * 2
+				*(dp + o) = *(dp + o) + s * gainL
+				*(dp + o + 1) = *(dp + o + 1) + s * gainR
+				pos = pos + rateStep
+				f += 1
 			}
 		}
-		let idx = pos as I64
-		let frac = (pos - idx as F64) as F32
-		let nextIdx = if idx + 1 < srcFrames {
-			idx + 1
-		} else if looping {
-			0
-		} else {
-			idx
+	}
+	pos
+}
+
+/// SIMD mono-to-mono linear resampling accumulate (4 mono frames per `F32x4` interior step).
+@NoGC
+fun MixResampleMonoSimd(
+	dst: List[F32],
+	src: List[F32],
+	srcFrames: I64,
+	nFrames: I64,
+	startPos: F64,
+	rateStep: F64,
+	gain: F32,
+	looping: Bool,
+) -> F64 {
+	if nFrames <= 0 || srcFrames <= 0 {
+		return startPos
+	}
+	if nFrames > dst.Len() || srcFrames > src.Len() {
+		return startPos
+	}
+	let srcFramesF = srcFrames as F64
+	let safeEnd = srcFramesF - 1.0
+	let useSimd = nFrames >= 4 && HasSimd128F32()
+	let g4 = simd.F32x4.Splat(gain)
+	let v0Arr: Array[F32, 4] = Array.Zero()
+	let v1Arr: Array[F32, 4] = Array.Zero()
+	let frArr: Array[F32, 4] = Array.Zero()
+	var pos = startPos
+	var f: I64 = 0
+	fixed (dst, src) {
+		// SAFETY: `dst` and `src` are pinned by `fixed`; upfront guards enforce `nFrames <= dst.Len()` and `srcFrames <= src.Len()`.
+		unsafe {
+			let dp = dst.AsPtr()
+			let sp = src.AsPtr()
+			let p0F = v0Arr.AsPtr()
+			let p1F = v1Arr.AsPtr()
+			let pFrF = frArr.AsPtr()
+			for f < nFrames {
+				let take = if useSimd {
+					SafeInteriorSteps(pos, rateStep, safeEnd, nFrames - f)
+				} else {
+					0
+				}
+				if take >= 4 {
+					let endF = f + take
+					for f + 4 <= endF {
+						let p0 = pos
+						let p1 = p0 + rateStep
+						let p2 = p1 + rateStep
+						let p3 = p2 + rateStep
+						let i0 = p0 as I64
+						let i1 = p1 as I64
+						let i2 = p2 as I64
+						let i3 = p3 as I64
+						*p0F = *(sp + i0)
+						*(p0F + 1) = *(sp + i1)
+						*(p0F + 2) = *(sp + i2)
+						*(p0F + 3) = *(sp + i3)
+						*p1F = *(sp + i0 + 1)
+						*(p1F + 1) = *(sp + i1 + 1)
+						*(p1F + 2) = *(sp + i2 + 1)
+						*(p1F + 3) = *(sp + i3 + 1)
+						*pFrF = (p0 - i0 as F64) as F32
+						*(pFrF + 1) = (p1 - i1 as F64) as F32
+						*(pFrF + 2) = (p2 - i2 as F64) as F32
+						*(pFrF + 3) = (p3 - i3 as F64) as F32
+						let v0 = simd.F32x4.Load(p0F)
+						let v1 = simd.F32x4.Load(p1F)
+						let interp = v1.Sub(v0).Fma(simd.F32x4.Load(pFrF), v0)
+						interp.Fma(g4, simd.F32x4.Load(dp + f)).Store(dp + f)
+						pos = p3 + rateStep
+						f += 4
+					}
+					for f < endF {
+						let i0 = pos as I64
+						let frac = (pos - i0 as F64) as F32
+						let s0 = *(sp + i0)
+						*(dp + f) = *(dp + f) + (s0 + (*(sp + i0 + 1) - s0) * frac) * gain
+						pos = pos + rateStep
+						f += 1
+					}
+					continue
+				}
+				if pos >= srcFramesF {
+					if looping {
+						pos = WrapPosition(pos, srcFramesF)
+					} else {
+						return pos
+					}
+				}
+				let idx = pos as I64
+				let frac = (pos - idx as F64) as F32
+				let nextIdx = if idx + 1 < srcFrames {
+					idx + 1
+				} else if looping {
+					0
+				} else {
+					idx
+				}
+				let s0 = *(sp + idx)
+				*(dp + f) = *(dp + f) + (s0 + (*(sp + nextIdx) - s0) * frac) * gain
+				pos = pos + rateStep
+				f += 1
+			}
 		}
-		let b0 = idx * 2
-		let b1 = nextIdx * 2
-		let l0 = src[b0]
-		let r0 = src[b0 + 1]
-		let sL = l0 + (src[b1] - l0) * frac
-		let sR = r0 + (src[b1 + 1] - r0) * frac
-		let outIdx = f * 2
-		dst[outIdx] = dst[outIdx] + sL * gainL
-		dst[outIdx + 1] = dst[outIdx + 1] + sR * gainR
-		pos = pos + rateStep
-		f += 1
 	}
 	pos
 }

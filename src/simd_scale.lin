@@ -1,5 +1,6 @@
-//! Internal SIMD master gain scaling, hard-clamping, and soft-clipping kernels.
-//! Uses `core.simd.F32x8` (AVX2) or `core.simd.F32x4` (NEON/SSE4.2) with exact scalar fallback.
+//! Internal SIMD master gain scaling, hard-clamping, and vectorized Pade `[9/8]` `tanh` soft-clipping.
+//! Uses 16-float unrolled `core.simd.F32x8` (AVX2) or `core.simd.F32x4` (NEON/SSE4.2/WASM128)
+//! with cross-arch NaN-safe clamping (`negOne.Max(one.Min(v))`) and exact scalar fallback.
 //! No `unsafe` leaks into any public API.
 
 import core.simd
@@ -14,9 +15,9 @@ fun ScaleClampHardScalar(dst: List[F32], src: List[F32], count: I64, master: F32
 	}
 }
 
-/// SIMD master gain scaling and hard clamp into `dst[0..count]`.
-/// Uses `scaled.Sum()` to detect any `NaN` (or `+Inf + -Inf`) lane before `Min`/`Max` so that
-/// NaN sanitization matches `ClampOutput` identically on SSE2, AVX2, NEON, and WASM128.
+/// SIMD master gain scaling and hard clamp into `dst[0..count]` (16 floats/iter with combined NaN check).
+/// Uses `(s0 + s1 + s2 + s3).Sum()` to detect any `NaN` (or `+Inf + -Inf`) lane before clamping
+/// so NaN sanitization matches `ClampOutput` identically on SSE2, AVX2, NEON, and WASM128.
 @NoGC
 fun ScaleClampHardSimd(dst: List[F32], src: List[F32], count: I64, master: F32) {
 	if count <= 0 || count > dst.Len() || count > src.Len() {
@@ -39,11 +40,27 @@ fun ScaleClampHardSimd(dst: List[F32], src: List[F32], count: I64, master: F32) 
 			unsafe {
 				let dp = dst.AsPtr()
 				let sp = src.AsPtr()
-				for i + 8 <= count {
-					let scaled = simd.F32x8.Load(sp + i).Mul(m8)
-					let check = scaled.Sum()
+				for i + 16 <= count {
+					let s0 = simd.F32x8.Load(sp + i).Mul(m8)
+					let s1 = simd.F32x8.Load(sp + i + 8).Mul(m8)
+					let check = s0.Add(s1).Sum()
 					if check == check {
-						scaled.Min(one8).Max(negOne8).Store(dp + i)
+						negOne8.Max(one8.Min(s0)).Store(dp + i)
+						negOne8.Max(one8.Min(s1)).Store(dp + i + 8)
+					} else {
+						var j: I64 = 0
+						for j < 16 {
+							*(dp + i + j) = ClampOutputF32(*(sp + i + j) * master)
+							j += 1
+						}
+					}
+					i += 16
+				}
+				if i + 8 <= count {
+					let s0 = simd.F32x8.Load(sp + i).Mul(m8)
+					let check = s0.Sum()
+					if check == check {
+						negOne8.Max(one8.Min(s0)).Store(dp + i)
 					} else {
 						var j: I64 = 0
 						for j < 8 {
@@ -54,10 +71,10 @@ fun ScaleClampHardSimd(dst: List[F32], src: List[F32], count: I64, master: F32) 
 					i += 8
 				}
 				if i + 4 <= count {
-					let scaled = simd.F32x4.Load(sp + i).Mul(m4)
-					let check = scaled.Sum()
+					let s0 = simd.F32x4.Load(sp + i).Mul(m4)
+					let check = s0.Sum()
 					if check == check {
-						scaled.Min(one4).Max(negOne4).Store(dp + i)
+						negOne4.Max(one4.Min(s0)).Store(dp + i)
 					} else {
 						var j: I64 = 0
 						for j < 4 {
@@ -75,11 +92,31 @@ fun ScaleClampHardSimd(dst: List[F32], src: List[F32], count: I64, master: F32) 
 			unsafe {
 				let dp = dst.AsPtr()
 				let sp = src.AsPtr()
-				for i + 4 <= count {
-					let scaled = simd.F32x4.Load(sp + i).Mul(m4)
-					let check = scaled.Sum()
+				for i + 16 <= count {
+					let s0 = simd.F32x4.Load(sp + i).Mul(m4)
+					let s1 = simd.F32x4.Load(sp + i + 4).Mul(m4)
+					let s2 = simd.F32x4.Load(sp + i + 8).Mul(m4)
+					let s3 = simd.F32x4.Load(sp + i + 12).Mul(m4)
+					let check = s0.Add(s1).Add(s2.Add(s3)).Sum()
 					if check == check {
-						scaled.Min(one4).Max(negOne4).Store(dp + i)
+						negOne4.Max(one4.Min(s0)).Store(dp + i)
+						negOne4.Max(one4.Min(s1)).Store(dp + i + 4)
+						negOne4.Max(one4.Min(s2)).Store(dp + i + 8)
+						negOne4.Max(one4.Min(s3)).Store(dp + i + 12)
+					} else {
+						var j: I64 = 0
+						for j < 16 {
+							*(dp + i + j) = ClampOutputF32(*(sp + i + j) * master)
+							j += 1
+						}
+					}
+					i += 16
+				}
+				for i + 4 <= count {
+					let s0 = simd.F32x4.Load(sp + i).Mul(m4)
+					let check = s0.Sum()
+					if check == check {
+						negOne4.Max(one4.Min(s0)).Store(dp + i)
 					} else {
 						var j: I64 = 0
 						for j < 4 {
@@ -98,8 +135,130 @@ fun ScaleClampHardSimd(dst: List[F32], src: List[F32], count: I64, master: F32) 
 	}
 }
 
+/// Evaluates normalized Pade `[9/8]` `tanh(x)` on a 4-wide `F32x4` vector (valid for `|x| <= 4.0`, max error `< 3e-7`).
+@Inline
+@NoGC
+fun TanhPadeF32x4(
+	x: simd.F32x4,
+	x2: simd.F32x4,
+	vOne: simd.F32x4,
+	n1: simd.F32x4,
+	n2: simd.F32x4,
+	n3: simd.F32x4,
+	n4: simd.F32x4,
+	d1: simd.F32x4,
+	d2: simd.F32x4,
+	d3: simd.F32x4,
+	d4: simd.F32x4,
+) -> simd.F32x4 {
+	let num = x.Mul(x2.Fma(x2.Fma(x2.Fma(x2.Fma(n4, n3), n2), n1), vOne))
+	let den = x2.Fma(x2.Fma(x2.Fma(x2.Fma(d4, d3), d2), d1), vOne)
+	num.Div(den)
+}
+
+/// SIMD master gain scaling and smooth `tanh` soft clipping into `dst[0..count]` (8 floats/iter NEON/SSE2/WASM128).
+/// Checks finiteness (`check == check`) and exact range `x^2 <= 16.0` (`sixteen.Max(x2).Sum() == 128.0f32`)
+/// before running vectorized FMA Pade `[9/8]`, falling back to `SoftClipSample` on loud peaks (`|x| > 4`) or `NaN`.
+@NoGC
+fun ScaleSoftClipSimd(dst: List[F32], src: List[F32], count: I64, master: F32) {
+	if count <= 0 || count > dst.Len() || count > src.Len() {
+		return
+	}
+	var i: I64 = 0
+	if count >= 4 && HasSimd128F32() {
+		let m4 = simd.F32x4.Splat(master)
+		let vOne = simd.F32x4.Splat(1.0f32)
+		let vSixteen = simd.F32x4.Splat(16.0f32)
+		let n1 = simd.F32x4.Splat(0.13725490196078433f32)
+		let n2 = simd.F32x4.Splat(0.00392156862745098f32)
+		let n3 = simd.F32x4.Splat(0.000028729439043164533f32)
+		let n4 = simd.F32x4.Splat(0.000000029019636862774115f32)
+		let d1 = simd.F32x4.Splat(0.47058823529411764f32)
+		let d2 = simd.F32x4.Splat(0.027450980392156862f32)
+		let d3 = simd.F32x4.Splat(0.0004022121669180493f32)
+		let d4 = simd.F32x4.Splat(0.0000013058836588248352f32)
+		fixed (dst, src) {
+			// SAFETY: `dst` and `src` are pinned by `fixed`; upfront guards guarantee `count <= dst.Len()` and `count <= src.Len()`.
+			unsafe {
+				let dp = dst.AsPtr()
+				let sp = src.AsPtr()
+				for i + 8 <= count {
+					let x0 = simd.F32x4.Load(sp + i).Mul(m4)
+					let x1 = simd.F32x4.Load(sp + i + 4).Mul(m4)
+					let check = x0.Add(x1).Sum()
+					if check == check {
+						let x2_0 = x0.Mul(x0)
+						let x2_1 = x1.Mul(x1)
+						if vSixteen.Max(x2_0).Add(vSixteen.Max(x2_1)).Sum() == 128.0f32 {
+							TanhPadeF32x4(x0, x2_0, vOne, n1, n2, n3, n4, d1, d2, d3, d4).Store(dp + i)
+							TanhPadeF32x4(x1, x2_1, vOne, n1, n2, n3, n4, d1, d2, d3, d4).Store(dp + i + 4)
+							i += 8
+							continue
+						}
+					}
+					var j: I64 = 0
+					for j < 8 {
+						*(dp + i + j) = SoftClipSample((*(sp + i + j) * master) as F64) as F32
+						j += 1
+					}
+					i += 8
+				}
+				for i + 4 <= count {
+					let x0 = simd.F32x4.Load(sp + i).Mul(m4)
+					let check = x0.Sum()
+					if check == check {
+						let x2_0 = x0.Mul(x0)
+						if vSixteen.Max(x2_0).Sum() == 64.0f32 {
+							TanhPadeF32x4(x0, x2_0, vOne, n1, n2, n3, n4, d1, d2, d3, d4).Store(dp + i)
+							i += 4
+							continue
+						}
+					}
+					var j: I64 = 0
+					for j < 4 {
+						*(dp + i + j) = SoftClipSample((*(sp + i + j) * master) as F64) as F32
+						j += 1
+					}
+					i += 4
+				}
+			}
+		}
+	}
+	for i < count {
+		dst[i] = SoftClipSample((src[i] * master) as F64) as F32
+		i += 1
+	}
+}
+
+/// Scales and hard-clamps `src[0..count]` into a caller-provided `dst` buffer (zero alloc once sized).
+fun ScaleClampHardInto(dst: List[F32], src: List[F32], count: I64, master: F32) {
+	dst.Clear()
+	if count <= 0 || count > src.Len() {
+		return
+	}
+	if dst.Cap() < count {
+		dst.Reserve(count)
+	}
+	// SAFETY: `dst` has capacity `>= count`; `ScaleClampHardSimd` overwrites all `count` elements immediately.
+	unsafe dst.SetLen(count)
+	ScaleClampHardSimd(dst, src, count, master)
+}
+
+/// Scales and soft-clips `src[0..count]` into a caller-provided `dst` buffer (zero alloc once sized).
+fun ScaleSoftClipInto(dst: List[F32], src: List[F32], count: I64, master: F32) {
+	dst.Clear()
+	if count <= 0 || count > src.Len() {
+		return
+	}
+	if dst.Cap() < count {
+		dst.Reserve(count)
+	}
+	// SAFETY: `dst` has capacity `>= count`; `ScaleSoftClipSimd` overwrites all `count` elements immediately.
+	unsafe dst.SetLen(count)
+	ScaleSoftClipSimd(dst, src, count, master)
+}
+
 /// Scales and hard-clamps `src[0..count]` directly into a newly sized `List[F32]`.
-/// Uses `F32x8` (AVX2) or `F32x4` (NEON/SSE2) SIMD with direct store and exact NaN sanitization.
 fun ScaleClampHardToList(src: List[F32], count: I64, master: F32) -> List[F32] {
 	let out: List[F32] = List[F32].WithCapacity(count)
 	if count <= 0 || count > src.Len() {
@@ -111,7 +270,7 @@ fun ScaleClampHardToList(src: List[F32], count: I64, master: F32) -> List[F32] {
 	out
 }
 
-/// Scales `src[0..count]` by `master` using SIMD `F32x8`/`F32x4`, then applies smooth `tanh` soft clipping.
+/// Scales `src[0..count]` by `master` and applies smooth `tanh` soft clipping into a new `List[F32]`.
 fun ScaleSoftClipToList(src: List[F32], count: I64, master: F32) -> List[F32] {
 	let out: List[F32] = List[F32].WithCapacity(count)
 	if count <= 0 || count > src.Len() {
@@ -119,25 +278,6 @@ fun ScaleSoftClipToList(src: List[F32], count: I64, master: F32) -> List[F32] {
 	}
 	// SAFETY: `out` has capacity `count`; every element in `[0..count)` is written before returning.
 	unsafe out.SetLen(count)
-	fixed (src, out) {
-		// SAFETY: `src` and `out` are pinned by `fixed`; `count <= src.Len()` and `out.Len() == count`.
-		unsafe {
-			let sp = src.AsPtr()
-			let op = out.AsPtr()
-			var i: I64 = 0
-			for i < count {
-				let x = (*(sp + i) * master) as F64
-				if x >= -4.0 && x <= 4.0 {
-					let x2 = x * x
-					let num = x * (34459425.0 + x2 * (4729725.0 + x2 * (135135.0 + x2 * (990.0 + x2))))
-					let den = 34459425.0 + x2 * (16216200.0 + x2 * (945945.0 + x2 * (13860.0 + x2 * 45.0)))
-					*(op + i) = (num / den) as F32
-				} else {
-					*(op + i) = SoftClipSample(x) as F32
-				}
-				i += 1
-			}
-		}
-	}
+	ScaleSoftClipSimd(out, src, count, master)
 	out
 }

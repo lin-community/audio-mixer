@@ -137,6 +137,7 @@ fun NaiveResampleMix(
 }
 
 // Placed first per C19 (--race allocation-cluster hygiene).
+@When(BuildTarget.HAS_THREADS)
 @Test
 fun TestRaceFourWorkersIndependentMixers(t: ^testing.Test) {
 	let tasks: List[Task[Bool]] = []

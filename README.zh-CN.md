@@ -4,7 +4,7 @@
 
 纯 Lin 实现的单声道/立体声软件混音器，直接消费 `lin-community/audio` 的 `AudioBuffer`（样本类型为 `List[F64]`）。
 
-零 FFI、零 `unsafe`、不依赖 `std.net` / `std.fs` / `std.time`，可原生编译至 Native、`wasm32` 与 `js`。
+零 FFI（`[pure]`）、不依赖 `std.net` / `std.fs` / `std.time`，公开 API 零 `unsafe`（内部 `core.simd` 内核严格隔离在 `src/simd_*.lin`）— 可原生编译至 Native、`wasm32` 与 `js`。
 
 ## 功能特性
 
@@ -16,7 +16,7 @@
 - 二维反距离衰减 `1 / (1 + d)`，支持动态更新听者坐标
 - 主总线音量缩放与防爆音保护：默认在 `[-1.0, 1.0]` 内保持精确线性增益、超出硬限幅并过滤 `NaN`/`±Inf`；可选 `SetSoftClip(true)` 开启平滑 `tanh` 软限幅
 - 分配前硬上限控制：`MixerLimits.maxVoices` 与 `MixerLimits.maxFramesPerMix`
-- 内部复用 `F64` 累加缓冲与扁平 `List[Voice]` 声部池
+- 内部复用 `F32` 累加缓冲、扁平 `List[Voice]` 声部池，并提供零分配 `MixInto(dst, frames)` 实时回调接口
 
 ## 安装依赖
 
@@ -24,7 +24,7 @@
 
 ```toml
 [dependencies]
-audio_mixer = { pkg = "lin-community/audio-mixer", version = ">=0.1.4" }
+audio_mixer = { pkg = "lin-community/audio-mixer", version = ">=0.1.5" }
 "lin-community/audio" = ">=0.1.3"
 ```
 
@@ -68,7 +68,7 @@ fun Demo() -> List[F32] {
 - 错误类型：`MixerErrorKind`（`InvalidFormat`、`InvalidConfig`、`MaxVoices`、`UnknownVoice`）、`MixerError`（`kind`、`message`、`Message()`、`ToString()`）
 - 配置与选项：`MixerLimits { maxVoices = 128; maxFramesPerMix = 65536 }`、`MixerFormat { sampleRate = 48000; channels = 2 }`、`PlayOptions { volume = 1.0; pan = 0.0; looping = false; fadeInFrames = 0; fadeOutFrames = 0; x = 0.0; y = 0.0; spatial = false }`
 - 辅助函数：`IsFinite`、`ClampOutput`、`SoftClipSample`、`DistanceAttenuation`
-- `Mixer` 方法：`New`、`Format`、`Limits`、`ActiveVoices`、`MasterVolume`、`SetMasterVolume`、`SoftClipEnabled`、`SetSoftClip`、`SetListenerPosition`、`Play`、`Stop`、`SetVolume`、`SetPan`、`SetPosition`、`Mix`
+- `Mixer` 方法：`New`、`Format`、`Limits`、`ActiveVoices`、`MasterVolume`、`SetMasterVolume`、`SoftClipEnabled`、`SetSoftClip`、`SetListenerPosition`、`Play`、`Stop`、`SetVolume`、`SetPan`、`SetPosition`、`Mix`、`MixInto`
 
 ### 声像与限幅说明
 
@@ -78,16 +78,21 @@ fun Demo() -> List[F32] {
 
 ## 性能基准（Performance Baselines）
 
-在 `lin 0.20.2`（`aarch64-macos`）下执行 `lin bench . --samples 5 --time 200ms` 实测结果：
+Apple M6（`arm64`，`Lin 0.22.0-rc.1 --opt speed`，100% 纯 Lin SIMD `F32x4` / `F32x8`）：
 
-| 基准用例 | Median | Mean | 吞吐量 | B/op | allocs/op |
+| 场景 | v0.1.4 | v0.1.5（`Mix`） | v0.1.5（`MixInto` 零分配） | 加速比 | 参考（`clang -O3` C，复用输出缓冲） |
 | :--- | :---: | :---: | :---: | :---: | :---: |
-| `BenchMixMono256` | `20.5 us` | `23.5 us` | `47.6 MB/s` | `1.0 KB` | `2` |
-| `BenchMixStereo512` | `96.9 us` | `91.1 us` | `40.3 MB/s` | `4.0 KB` | `2` |
-| `BenchResample44kTo48k` | `122.9 us` | `113.2 us` | `31.8 MB/s` | `4.1 KB` | `2` |
-| `BenchMix32Voices256` | `728.0 us` | `742.0 us` | `2.7 MB/s` | `2.2 KB` | `2` |
+| `MixMonoToStereo` 512 | `5.31 us` | **`0.95 us`** | `1.28 us` | **5.59×** | `0.28 us` |
+| `MixSoftClip` 4096（Padé `[9/8]` `tanh`） | `21.12 us` | **`5.32 us`** | **`4.51 us`** | **4.68×** | `12.29 us` |
+| `MixSoftClip` 512 | `2.88 us` | **`0.99 us`** | — | **2.91×** | — |
+| `ResampleMonoToStereo` 44.1k→48k 512 | `6.11 us` | **`2.81 us`** | — | **2.18×** | — |
+| `ResampleStereo` 44.1k→48k 512 | `5.41 us` | **`2.79 us`** | **`2.56 us`** | **2.11×** | `1.03 us` |
+| `Mix32Voices` 256（16×48k + 16×44.1k） | `40.54 us` | **`19.64 us`** | — | **2.06×** | — |
+| `MixHardClamp` 4096 | `4.66 us` | **`3.15 us`** | **`2.31 us`** | **2.02×** | `1.52 us` |
+| `MixStereo` 512 | `0.91 us` | **`0.78 us`** | — | **1.16×** | — |
+| `MixMono` 256 | `0.57 us` | **`0.52 us`** | — | **1.09×** | — |
 
-`Mix` 通过 `List[F32].WithCapacity(totalOut)` 一次性预分配返回缓冲（`2 allocs/op`：列表头 + 底层数组）；内部 `F64` 累加缓冲已在多次 `Mix` 调用间复用。
+`MixInto` 直接写入调用方提供的 `List[F32]`，容量稳定后零堆分配；`Mix` 通过 `List[F32].WithCapacity(totalOut)` 一次性预分配返回缓冲；内部 `F32` 累加缓冲在多次调用间复用。
 
 ## 已知限制（Known Limitations）
 
@@ -95,7 +100,7 @@ fun Demo() -> List[F32] {
 - 仅提供线性插值重采样（混音器内暂未集成 windowed-sinc 或三次插值）。
 - 不包含卷积混响、EQ 或声部级效果链。
 - 仅负责纯软件混音，不直接驱动声卡设备输出（请配合 `miniaudio` / `openal` 使用）。
-- 每次调用 `Mix` 都会分配并返回新的 `List[F32]`（已通过 `List[F32].WithCapacity` 一次性预分配）。
+- 每次调用 `Mix` 都会分配并返回新的 `List[F32]`（实时音频回调请使用零分配的 `MixInto(dst, frames)`）。
 
 ## 开发与验证
 

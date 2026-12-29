@@ -1,6 +1,6 @@
-//! Internal SIMD CPU dispatch, clamping, zeroing, and PCM accumulation kernels.
+//! Internal SIMD CPU dispatch, clamping, zeroing, buffer helpers, and PCM accumulation kernels.
 //! Dispatches `core.simd.F32x8` on AVX2 CPUs (`core.cpu.Has(.Avx2)`),
-//! `core.simd.F32x4` directly on ARM64 NEON / x86_64 SSE4.2 (`core.cpu.Has(.Asimd)` / `.Sse42`),
+//! `core.simd.F32x4` directly on ARM64 NEON / x86_64 SSE4.2 / WASM SIMD128,
 //! and falls back to exact scalar loops everywhere else.
 //! No `unsafe` leaks into any public API.
 
@@ -14,11 +14,11 @@ fun HasAvx2F32() -> Bool {
 	BuildTarget.ARCH == .X86_64 && cpu.Has(.Avx2)
 }
 
-/// Returns `true` when hardware 128-bit float SIMD (NEON / SSE4.2 / AVX2) is available at runtime.
+/// Returns `true` when hardware 128-bit float SIMD (NEON / SSE4.2 / AVX2 / WASM128) is available.
 @Inline
 @NoGC
 fun HasSimd128F32() -> Bool {
-	cpu.Has(.Asimd) || cpu.Has(.Avx2) || cpu.Has(.Sse42)
+	cpu.Has(.Asimd) || cpu.Has(.Avx2) || cpu.Has(.Sse42) || BuildTarget.ARCH == .Wasm32
 }
 
 /// Clamps a single `F32` sample to `[-1.0, 1.0]`, mapping `NaN` to `0.0`.
@@ -37,6 +37,52 @@ fun ClampOutputF32(x: F32) -> F32 {
 	x
 }
 
+/// Converts a `List[F64]` PCM sample buffer into an owned `List[F32]` with a single allocation.
+fun CopyF64ToF32List(src: List[F64]) -> List[F32] {
+	let n = src.Len()
+	let out: List[F32] = List[F32].WithCapacity(n)
+	if n <= 0 {
+		return out
+	}
+	// SAFETY: `out` has capacity `n`; every element in `[0..n)` is written immediately below.
+	unsafe out.SetLen(n)
+	fixed (src, out) {
+		// SAFETY: `src` and `out` are pinned by `fixed` and both have length `n`.
+		unsafe {
+			let sp = src.AsPtr()
+			let dp = out.AsPtr()
+			var i: I64 = 0
+			for i + 4 <= n {
+				*(dp + i) = *(sp + i) as F32
+				*(dp + i + 1) = *(sp + i + 1) as F32
+				*(dp + i + 2) = *(sp + i + 2) as F32
+				*(dp + i + 3) = *(sp + i + 3) as F32
+				i += 4
+			}
+			for i < n {
+				*(dp + i) = *(sp + i) as F32
+				i += 1
+			}
+		}
+	}
+	out
+}
+
+/// Resizes `buf` to at least `total` elements and zeroes `buf[0..total]` using SIMD stores.
+fun ResizeF32Zero(buf: List[F32], total: I64) {
+	if total <= 0 {
+		return
+	}
+	if buf.Len() < total {
+		if buf.Cap() < total {
+			buf.Reserve(total - buf.Len())
+		}
+		// SAFETY: capacity is at least `total`; `ZeroF32Simd` initializes all `total` elements immediately below.
+		unsafe buf.SetLen(total)
+	}
+	ZeroF32Simd(buf, total)
+}
+
 /// Exact scalar zero-fill of `dst[0..count]`.
 @NoGC
 fun ZeroF32Scalar(dst: List[F32], count: I64) {
@@ -47,7 +93,7 @@ fun ZeroF32Scalar(dst: List[F32], count: I64) {
 	}
 }
 
-/// Zero-fills `dst[0..count]` using `F32x8` (AVX2) or `F32x4` (NEON/SSE2) stores.
+/// Zero-fills `dst[0..count]` using 64B-unrolled `F32x8` (AVX2) or `F32x4` (NEON/SSE2/WASM128) stores.
 @NoGC
 fun ZeroF32Simd(dst: List[F32], count: I64) {
 	if count <= 0 || count > dst.Len() {
@@ -62,10 +108,15 @@ fun ZeroF32Simd(dst: List[F32], count: I64) {
 		let z8 = simd.F32x8.Zero()
 		let z4 = simd.F32x4.Zero()
 		fixed (dst) {
-			// SAFETY: `dst` is pinned by `fixed` and `count <= dst.Len()`, so every `dp + i` store of 8 or 4 floats stays within bounds.
+			// SAFETY: `dst` is pinned by `fixed` and `count <= dst.Len()`, so every `dp + i` store stays within bounds.
 			unsafe {
 				let dp = dst.AsPtr()
-				for i + 8 <= count {
+				for i + 16 <= count {
+					z8.Store(dp + i)
+					z8.Store(dp + i + 8)
+					i += 16
+				}
+				if i + 8 <= count {
 					z8.Store(dp + i)
 					i += 8
 				}
@@ -78,15 +129,17 @@ fun ZeroF32Simd(dst: List[F32], count: I64) {
 	} else {
 		let z4 = simd.F32x4.Zero()
 		fixed (dst) {
-			// SAFETY: `dst` is pinned by `fixed` and `count <= dst.Len()`, so every `dp + i` store of 4 floats stays within bounds.
+			// SAFETY: `dst` is pinned by `fixed` and `count <= dst.Len()`, so every `dp + i` store stays within bounds.
 			unsafe {
 				let dp = dst.AsPtr()
-				for i + 8 <= count {
+				for i + 16 <= count {
 					z4.Store(dp + i)
 					z4.Store(dp + i + 4)
-					i += 8
+					z4.Store(dp + i + 8)
+					z4.Store(dp + i + 12)
+					i += 16
 				}
-				if i + 4 <= count {
+				for i + 4 <= count {
 					z4.Store(dp + i)
 					i += 4
 				}
@@ -109,8 +162,7 @@ fun MixAccumMonoScalar(dst: List[F32], dstOff: I64, src: List[F32], srcOff: I64,
 	}
 }
 
-/// SIMD mono accumulate using `F32x8` (AVX2) or paired `F32x4` (NEON/SSE2) FMA,
-/// with single upfront bounds check and exact scalar fallback.
+/// SIMD mono accumulate using 16-float unrolled `F32x8` (AVX2) or `F32x4` (NEON/SSE2/WASM128) FMA.
 @NoGC
 fun MixAccumMonoSimd(dst: List[F32], dstOff: I64, src: List[F32], srcOff: I64, count: I64, gain: F32) {
 	if count <= 0 || dstOff < 0 || srcOff < 0 {
@@ -132,16 +184,20 @@ fun MixAccumMonoSimd(dst: List[F32], dstOff: I64, src: List[F32], srcOff: I64, c
 			unsafe {
 				let dp = dst.AsPtr() + dstOff
 				let sp = src.AsPtr() + srcOff
-				for k + 8 <= count {
-					let s = simd.F32x8.Load(sp + k)
-					let d = simd.F32x8.Load(dp + k)
-					s.Fma(g8, d).Store(dp + k)
+				for k + 16 <= count {
+					simd.F32x8.Load(sp + k).Fma(g8, simd.F32x8.Load(dp + k)).Store(dp + k)
+					simd.F32x8
+						.Load(sp + k + 8)
+						.Fma(g8, simd.F32x8.Load(dp + k + 8))
+						.Store(dp + k + 8)
+					k += 16
+				}
+				if k + 8 <= count {
+					simd.F32x8.Load(sp + k).Fma(g8, simd.F32x8.Load(dp + k)).Store(dp + k)
 					k += 8
 				}
 				if k + 4 <= count {
-					let s = simd.F32x4.Load(sp + k)
-					let d = simd.F32x4.Load(dp + k)
-					s.Fma(g4, d).Store(dp + k)
+					simd.F32x4.Load(sp + k).Fma(g4, simd.F32x4.Load(dp + k)).Store(dp + k)
 					k += 4
 				}
 			}
@@ -153,19 +209,24 @@ fun MixAccumMonoSimd(dst: List[F32], dstOff: I64, src: List[F32], srcOff: I64, c
 			unsafe {
 				let dp = dst.AsPtr() + dstOff
 				let sp = src.AsPtr() + srcOff
-				for k + 8 <= count {
-					let s0 = simd.F32x4.Load(sp + k)
-					let d0 = simd.F32x4.Load(dp + k)
-					let s1 = simd.F32x4.Load(sp + k + 4)
-					let d1 = simd.F32x4.Load(dp + k + 4)
-					s0.Fma(g4, d0).Store(dp + k)
-					s1.Fma(g4, d1).Store(dp + k + 4)
-					k += 8
+				for k + 16 <= count {
+					simd.F32x4.Load(sp + k).Fma(g4, simd.F32x4.Load(dp + k)).Store(dp + k)
+					simd.F32x4
+						.Load(sp + k + 4)
+						.Fma(g4, simd.F32x4.Load(dp + k + 4))
+						.Store(dp + k + 4)
+					simd.F32x4
+						.Load(sp + k + 8)
+						.Fma(g4, simd.F32x4.Load(dp + k + 8))
+						.Store(dp + k + 8)
+					simd.F32x4
+						.Load(sp + k + 12)
+						.Fma(g4, simd.F32x4.Load(dp + k + 12))
+						.Store(dp + k + 12)
+					k += 16
 				}
-				if k + 4 <= count {
-					let s = simd.F32x4.Load(sp + k)
-					let d = simd.F32x4.Load(dp + k)
-					s.Fma(g4, d).Store(dp + k)
+				for k + 4 <= count {
+					simd.F32x4.Load(sp + k).Fma(g4, simd.F32x4.Load(dp + k)).Store(dp + k)
 					k += 4
 				}
 			}
@@ -202,8 +263,7 @@ fun MixAccumStereoScalar(
 	}
 }
 
-/// SIMD interleaved stereo accumulate using `F32x8` (AVX2) or paired `F32x4` (NEON/SSE2) FMA,
-/// with single upfront bounds check and exact scalar fallback.
+/// SIMD interleaved stereo accumulate using 16-float unrolled `F32x8` (AVX2) or `F32x4` (NEON/SSE2/WASM128) FMA.
 @NoGC
 fun MixAccumStereoSimd(dst: List[F32], dstOff: I64, src: List[F32], srcOff: I64, frames: I64, gainL: F32, gainR: F32) {
 	if frames <= 0 || dstOff < 0 || srcOff < 0 {
@@ -228,16 +288,20 @@ fun MixAccumStereoSimd(dst: List[F32], dstOff: I64, src: List[F32], srcOff: I64,
 			unsafe {
 				let dp = dst.AsPtr() + dstOff
 				let sp = src.AsPtr() + srcOff
-				for k + 8 <= nSamples {
-					let s = simd.F32x8.Load(sp + k)
-					let d = simd.F32x8.Load(dp + k)
-					s.Fma(g8, d).Store(dp + k)
+				for k + 16 <= nSamples {
+					simd.F32x8.Load(sp + k).Fma(g8, simd.F32x8.Load(dp + k)).Store(dp + k)
+					simd.F32x8
+						.Load(sp + k + 8)
+						.Fma(g8, simd.F32x8.Load(dp + k + 8))
+						.Store(dp + k + 8)
+					k += 16
+				}
+				if k + 8 <= nSamples {
+					simd.F32x8.Load(sp + k).Fma(g8, simd.F32x8.Load(dp + k)).Store(dp + k)
 					k += 8
 				}
 				if k + 4 <= nSamples {
-					let s = simd.F32x4.Load(sp + k)
-					let d = simd.F32x4.Load(dp + k)
-					s.Fma(g4, d).Store(dp + k)
+					simd.F32x4.Load(sp + k).Fma(g4, simd.F32x4.Load(dp + k)).Store(dp + k)
 					k += 4
 				}
 			}
@@ -248,19 +312,24 @@ fun MixAccumStereoSimd(dst: List[F32], dstOff: I64, src: List[F32], srcOff: I64,
 			unsafe {
 				let dp = dst.AsPtr() + dstOff
 				let sp = src.AsPtr() + srcOff
-				for k + 8 <= nSamples {
-					let s0 = simd.F32x4.Load(sp + k)
-					let d0 = simd.F32x4.Load(dp + k)
-					let s1 = simd.F32x4.Load(sp + k + 4)
-					let d1 = simd.F32x4.Load(dp + k + 4)
-					s0.Fma(g4, d0).Store(dp + k)
-					s1.Fma(g4, d1).Store(dp + k + 4)
-					k += 8
+				for k + 16 <= nSamples {
+					simd.F32x4.Load(sp + k).Fma(g4, simd.F32x4.Load(dp + k)).Store(dp + k)
+					simd.F32x4
+						.Load(sp + k + 4)
+						.Fma(g4, simd.F32x4.Load(dp + k + 4))
+						.Store(dp + k + 4)
+					simd.F32x4
+						.Load(sp + k + 8)
+						.Fma(g4, simd.F32x4.Load(dp + k + 8))
+						.Store(dp + k + 8)
+					simd.F32x4
+						.Load(sp + k + 12)
+						.Fma(g4, simd.F32x4.Load(dp + k + 12))
+						.Store(dp + k + 12)
+					k += 16
 				}
-				if k + 4 <= nSamples {
-					let s = simd.F32x4.Load(sp + k)
-					let d = simd.F32x4.Load(dp + k)
-					s.Fma(g4, d).Store(dp + k)
+				for k + 4 <= nSamples {
+					simd.F32x4.Load(sp + k).Fma(g4, simd.F32x4.Load(dp + k)).Store(dp + k)
 					k += 4
 				}
 			}
@@ -270,5 +339,65 @@ fun MixAccumStereoSimd(dst: List[F32], dstOff: I64, src: List[F32], srcOff: I64,
 		dst[dstOff + k] = dst[dstOff + k] + src[srcOff + k] * gainL
 		dst[dstOff + k + 1] = dst[dstOff + k + 1] + src[srcOff + k + 1] * gainR
 		k += 2
+	}
+}
+
+/// SIMD mono-to-stereo interleaved accumulate (4 mono samples -> 8 stereo floats per iteration).
+/// Duplicates mono samples via 64-bit `U64` bit-packing `(u | (u << 32))` and accumulates with `F32x4.Fma`.
+@NoGC
+fun MixAccumMonoToStereoSimd(
+	dst: List[F32],
+	dstOff: I64,
+	src: List[F32],
+	srcOff: I64,
+	frames: I64,
+	gainL: F32,
+	gainR: F32,
+) {
+	if frames <= 0 || dstOff < 0 || srcOff < 0 {
+		return
+	}
+	if dstOff + frames * 2 > dst.Len() || srcOff + frames > src.Len() {
+		return
+	}
+	var f: I64 = 0
+	if frames >= 4 && HasSimd128F32() {
+		let gArr: Array[F32, 4] = [gainL, gainR, gainL, gainR]
+		// SAFETY: `gArr` is a stack-allocated 4-element `Array[F32, 4]`.
+		let g4 = unsafe { simd.F32x4.Load(gArr.AsPtr()) }
+		let dupBuf: Array[U64, 4] = Array.Zero()
+		fixed (dst, src) {
+			// SAFETY: `dst` and `src` are pinned by `fixed`; upfront guards guarantee `dstOff + frames*2 <= dst.Len()` and `srcOff + frames <= src.Len()`.
+			unsafe {
+				let dp = dst.AsPtr() + dstOff
+				let sp = src.AsPtr() + srcOff
+				let dupU64 = dupBuf.AsPtr()
+				let dupF32 = dupU64 as *F32
+				for f + 4 <= frames {
+					let u0 = *((sp + f) as *U32) as U64
+					let u1 = *((sp + f + 1) as *U32) as U64
+					let u2 = *((sp + f + 2) as *U32) as U64
+					let u3 = *((sp + f + 3) as *U32) as U64
+					*dupU64 = u0 | (u0 << 32u64)
+					*(dupU64 + 1) = u1 | (u1 << 32u64)
+					*(dupU64 + 2) = u2 | (u2 << 32u64)
+					*(dupU64 + 3) = u3 | (u3 << 32u64)
+					let o = f * 2
+					simd.F32x4.Load(dupF32).Fma(g4, simd.F32x4.Load(dp + o)).Store(dp + o)
+					simd.F32x4
+						.Load(dupF32 + 4)
+						.Fma(g4, simd.F32x4.Load(dp + o + 4))
+						.Store(dp + o + 4)
+					f += 4
+				}
+			}
+		}
+	}
+	for f < frames {
+		let s = src[srcOff + f]
+		let o = dstOff + f * 2
+		dst[o] = dst[o] + s * gainL
+		dst[o + 1] = dst[o + 1] + s * gainR
+		f += 1
 	}
 }

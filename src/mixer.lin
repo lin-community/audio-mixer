@@ -174,13 +174,7 @@ def Mixer {
 
 		// Copy samples as F32 so external mutations of `buf` cannot corrupt playback
 		// and hot SIMD mixing loops avoid repeated F64->F32 conversions.
-		let totalSamples = buf.samples.Len()
-		let copied: List[F32] = List[F32].WithCapacity(totalSamples)
-		var si: I64 = 0
-		for si < totalSamples {
-			copied.Push(buf.samples[si] as F32)
-			si += 1
-		}
+		let copied = CopyF64ToF32List(buf.samples)
 
 		let v = Voice{
 			id: id
@@ -262,6 +256,42 @@ def Mixer {
 		true
 	}
 
+	/// Mixes `frames` output frames (clamped to `[0, limits.maxFramesPerMix]`) into caller-owned `dst`.
+	/// Clears `dst` and writes `clampedFrames * format.channels` interleaved `F32` samples with zero
+	/// allocations once `dst` has sufficient capacity. Returns the number of mixed frames (`clampedFrames`).
+	pub fun MixInto(var self, dst: List[F32], frames: I64) -> I64 {
+		dst.Clear()
+		if frames <= 0 {
+			return 0
+		}
+		let nFrames = if frames > self.limits.maxFramesPerMix {
+			self.limits.maxFramesPerMix
+		} else {
+			frames
+		}
+		let outCh = self.format.channels
+		let totalOut = nFrames * outCh
+
+		self.PrepareScratch(totalOut)
+
+		var vi = self.voices.Len() - 1
+		for vi >= 0 {
+			let done = MixVoice(var self.voices[vi], self.scratch, nFrames, outCh)
+			if done {
+				self.RemoveVoiceAt(vi)
+			}
+			vi -= 1
+		}
+
+		let master = self.masterVolume as F32
+		if self.softClip {
+			ScaleSoftClipInto(dst, self.scratch, totalOut, master)
+		} else {
+			ScaleClampHardInto(dst, self.scratch, totalOut, master)
+		}
+		nFrames
+	}
+
 	/// Mixes `frames` output frames (clamped to `[0, limits.maxFramesPerMix]`) into interleaved `List[F32]`.
 	/// Returned length is `clampedFrames * format.channels`.
 	pub fun Mix(var self, frames: I64) -> List[F32] {
@@ -319,17 +349,7 @@ def Mixer {
 	}
 
 	fun PrepareScratch(var self, total: I64) {
-		let curLen = self.scratch.Len()
-		if curLen < total {
-			ZeroF32Simd(self.scratch, curLen)
-			var j = curLen
-			for j < total {
-				self.scratch.Push(0.0f32)
-				j += 1
-			}
-			return
-		}
-		ZeroF32Simd(self.scratch, total)
+		ResizeF32Zero(self.scratch, total)
 	}
 }
 
@@ -360,6 +380,9 @@ fun MixVoice(var v: Voice, dst: List[F32], nFrames: I64, outCh: I64) -> Bool {
 	if sameRate && outCh == 2 && srcCh == 2 {
 		return MixVoiceStereoFast(var v, dst, nFrames, gainL as F32, gainR as F32)
 	}
+	if sameRate && outCh == 2 && srcCh == 1 {
+		return MixVoiceMonoToStereoFast(var v, dst, nFrames, gainL as F32, gainR as F32)
+	}
 	if !hasEnv && outCh == 2 && srcCh == 2 {
 		let nextPos = MixResampleStereoSimd(
 			dst,
@@ -372,6 +395,28 @@ fun MixVoice(var v: Voice, dst: List[F32], nFrames: I64, outCh: I64) -> Bool {
 			gainR as F32,
 			looping,
 		)
+		v.pos = nextPos
+		v.elapsedFrames = v.elapsedFrames + nFrames
+		return !looping && nextPos >= srcFramesF
+	}
+	if !hasEnv && outCh == 2 && srcCh == 1 {
+		let nextPos = MixResampleMonoToStereoSimd(
+			dst,
+			v.samples,
+			srcFrames,
+			nFrames,
+			v.pos,
+			rateStep,
+			gainL as F32,
+			gainR as F32,
+			looping,
+		)
+		v.pos = nextPos
+		v.elapsedFrames = v.elapsedFrames + nFrames
+		return !looping && nextPos >= srcFramesF
+	}
+	if !hasEnv && outCh == 1 && srcCh == 1 {
+		let nextPos = MixResampleMonoSimd(dst, v.samples, srcFrames, nFrames, v.pos, rateStep, baseGain as F32, looping)
 		v.pos = nextPos
 		v.elapsedFrames = v.elapsedFrames + nFrames
 		return !looping && nextPos >= srcFramesF
@@ -507,6 +552,36 @@ fun MixVoiceStereoFast(var v: Voice, dst: List[F32], nFrames: I64, gainL: F32, g
 		let avail = srcFrames - idx
 		let take = if rem < avail { rem } else { avail }
 		MixAccumStereoSimd(dst, outFrame * 2, samples, idx * 2, take, gainL, gainR)
+		idx += take
+		outFrame += take
+		rem -= take
+	}
+	v.pos = idx as F64
+	v.elapsedFrames = v.elapsedFrames + nFrames
+	!looping && idx >= srcFrames
+}
+
+@NoGC
+fun MixVoiceMonoToStereoFast(var v: Voice, dst: List[F32], nFrames: I64, gainL: F32, gainR: F32) -> Bool {
+	let srcFrames = v.srcFrames
+	let samples = v.samples
+	let looping = v.looping
+	var idx = v.pos as I64
+	var outFrame: I64 = 0
+	var rem = nFrames
+	for rem > 0 {
+		if idx >= srcFrames {
+			if looping {
+				idx = 0
+			} else {
+				v.pos = idx as F64
+				v.elapsedFrames = v.elapsedFrames + outFrame
+				return true
+			}
+		}
+		let avail = srcFrames - idx
+		let take = if rem < avail { rem } else { avail }
+		MixAccumMonoToStereoSimd(dst, outFrame * 2, samples, idx, take, gainL, gainR)
 		idx += take
 		outFrame += take
 		rem -= take
