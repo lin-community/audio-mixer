@@ -1,5 +1,7 @@
 # audio-mixer
 
+[English](README.md) | 简体中文
+
 纯 Lin 实现的单声道/立体声软件混音器，直接消费 `lin-community/audio` 的 `AudioBuffer`（样本类型为 `List[F64]`）。
 
 零 FFI、零 `unsafe`、不依赖 `std.net` / `std.fs` / `std.time`，可原生编译至 Native、`wasm32` 与 `js`。
@@ -18,11 +20,11 @@
 
 ## 安装依赖
 
-在 `lin.toml` 中请使用下划线别名引入（Lin `0.20.x` 要求含连字符的注册表包名使用下划线内联表别名）：
+在 `lin.toml` 中请使用下划线别名引入（Lin `>= 0.22.0` 要求含连字符的注册表包名使用下划线内联表别名）：
 
 ```toml
 [dependencies]
-audio_mixer = { pkg = "lin-community/audio-mixer", version = ">=0.1.0" }
+audio_mixer = { pkg = "lin-community/audio-mixer", version = ">=0.1.4" }
 "lin-community/audio" = ">=0.1.3"
 ```
 

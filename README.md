@@ -1,5 +1,7 @@
 # audio-mixer
 
+English | [简体中文](README.zh-CN.md)
+
 Pure-Lin mono/stereo software audio mixer consuming `lin-community/audio`'s `AudioBuffer` (`samples: List[F64]`).
 
 Zero FFI, zero `unsafe`, and zero imports of `std.net`, `std.fs`, or `std.time` — portable across Native, `wasm32`, and `js`.
@@ -18,11 +20,11 @@ Zero FFI, zero `unsafe`, and zero imports of `std.net`, `std.fs`, or `std.time` 
 
 ## Installation
 
-Add `audio-mixer` to `lin.toml` using an underscore alias (required for hyphenated registry package names in Lin `0.20.x`):
+Add `audio-mixer` to `lin.toml` using an underscore alias (required for hyphenated registry package names in Lin `>= 0.22.0`):
 
 ```toml
 [dependencies]
-audio_mixer = { pkg = "lin-community/audio-mixer", version = ">=0.1.0" }
+audio_mixer = { pkg = "lin-community/audio-mixer", version = ">=0.1.4" }
 "lin-community/audio" = ">=0.1.3"
 ```
 
