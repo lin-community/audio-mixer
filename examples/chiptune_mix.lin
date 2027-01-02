@@ -5,9 +5,8 @@
 //!   lin check --deny-warnings examples/chiptune_mix.lin
 
 import audio
+import audio_mixer
 import core.math
-// WORKAROUND(lin): see LIN_ISSUES.md #ISSUE-081 (`import audio_mixer` fails with PKG009 for hyphenated package names in Lin 0.21.0); use `import src as audio_mixer`.
-import src as audio_mixer
 
 fun MustPlay(var m: audio_mixer.Mixer, buf: audio.AudioBuffer, opts: audio_mixer.PlayOptions) -> I64 {
 	match m.Play(buf, opts) {

@@ -1,6 +1,6 @@
 [package]
 name = "audio-mixer"
-version = "0.1.6"
+version = "0.1.7"
 lin = ">=0.22.0"
 entry = "src"
 description = "Pure-Lin mono/stereo software audio mixer with linear resampling, pan, fades, looping, 2D distance attenuation, soft clipping, and voice limits."

@@ -40,21 +40,25 @@ def MixerError: ToString {
 }
 
 /// Constructs an `InvalidFormat` error.
+@Cold
 pub fun ErrInvalidFormat(msg: String) -> MixerError {
 	MixerError{ kind: .InvalidFormat; message: msg }
 }
 
 /// Constructs an `InvalidConfig` error.
+@Cold
 pub fun ErrInvalidConfig(msg: String) -> MixerError {
 	MixerError{ kind: .InvalidConfig; message: msg }
 }
 
 /// Constructs a `MaxVoices` error.
+@Cold
 pub fun ErrMaxVoices(msg: String) -> MixerError {
 	MixerError{ kind: .MaxVoices; message: msg }
 }
 
 /// Constructs an `UnknownVoice` error.
+@Cold
 pub fun ErrUnknownVoice(msg: String) -> MixerError {
 	MixerError{ kind: .UnknownVoice; message: msg }
 }
